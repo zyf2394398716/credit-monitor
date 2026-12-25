@@ -13,7 +13,7 @@ use windows::Win32::Foundation::{SetHandleInformation, HANDLE_FLAGS, HANDLE_FLAG
 use windows::Win32::System::Console::{GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE};
 use windows::Win32::System::Threading::{CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW};
 
-const SLOTS: [&str; 2] = ["google-1", "google-2"];
+const MAX_ACCOUNTS: usize = 99;
 const GUARD: &str = "CREDIT_MONITOR_COLLECTING";
 const QUERY_TIMEOUT: Duration = Duration::from_secs(60);
 const LOCK_TIMEOUT: Duration = Duration::from_secs(90);
@@ -78,10 +78,10 @@ fn parse_account(log: &str) -> Option<String> {
     email.contains('@').then(|| email.to_string())
 }
 
-/// 每个账号固定占一张卡片，先出现的占第一张。
-fn pick_slot(data: &Path, account: &str) -> Result<&'static str, String> {
+/// 每个账号固定用一个文件，新账号用第一个空号。
+fn pick_slot(data: &Path, account: &str) -> Result<String, String> {
     let mut empty = None;
-    for slot in SLOTS {
+    for slot in (1..=MAX_ACCOUNTS).map(|n| format!("google-{n}")) {
         match fs::read_to_string(data.join(format!("{slot}.json"))) {
             Ok(text) => {
                 let saved: Snapshot = serde_json::from_str(&text).map_err(|_| format!("{slot}.json 读不懂"))?;
@@ -95,7 +95,7 @@ fn pick_slot(data: &Path, account: &str) -> Result<&'static str, String> {
             Err(e) => return Err(e.to_string()),
         }
     }
-    empty.ok_or_else(|| "两张 Google 卡片都已被其他账号占用".into())
+    empty.ok_or_else(|| format!("Google 账号超过了 {MAX_ACCOUNTS} 个"))
 }
 
 fn query(root: &Path) -> Result<Snapshot, String> {
@@ -140,7 +140,7 @@ fn run(root: &Path, temp: &Path) -> Result<Snapshot, String> {
     let account = parse_account(&log).ok_or("日志里没有找到当前账号")?;
     let observed_at = clock::format(clock::now());
     let windows = parse_usage(&fs::read_to_string(&out).map_err(|e| e.to_string())?, &observed_at)?;
-    Ok(Snapshot { account: Some(account), observed_at, windows })
+    Ok(Snapshot { account: Some(account), plan: None, observed_at, windows })
 }
 
 fn record(root: &Path, data: &Path) -> Result<(), String> {
@@ -202,7 +202,7 @@ mod tests {
         assert_eq!(pick_slot(&dir, "b").unwrap(), "google-2");
         save("google-2", "b");
         assert_eq!(pick_slot(&dir, "a").unwrap(), "google-1");
-        assert!(pick_slot(&dir, "c").is_err());
+        assert_eq!(pick_slot(&dir, "c").unwrap(), "google-3");
         fs::remove_dir_all(&dir).unwrap();
     }
 }

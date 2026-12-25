@@ -29,3 +29,26 @@ test('没有额度数据时不写文件', async ($, on) => {
   await $.session.measure(measure([]))
   expect(writes).toBe(0)
 })
+
+test('按账号分开写', async ($, on) => {
+  const paths: string[] = []
+  let account = ''
+  on('clock.now', () => ({ value: NOW }))
+  on('fs.read', () => ({ value: '' }))
+  on('fs.write', (_, e) => {
+    const { path, text } = e as unknown as { path: string; text: string }
+    paths.push(path.split(/[\\/]/).pop()!)
+    account = JSON.parse(text).account
+    return { value: undefined }
+  })
+  on('prompt.context', (_, e) => ({ blocks: e.blocks }))
+  on('session.measure', (_, e) => ({ changed: e.changed }))
+  const limits = [{ kind: 'seven_day', percentUsed: 5 }]
+  await $.session.measure(measure(limits))
+  for (const who of ['a.b@example.com', 'c@example.org']) {
+    await $.prompt.context({ blocks: [{ name: 'userEmail', text: `The user's email address is ${who}. Use it.` }] } as never)
+    await $.session.measure(measure(limits))
+  }
+  expect(paths).toEqual(['claude.json', 'claude-a.b@example.com.json', 'claude-c@example.org.json'])
+  expect(account).toBe('c@example.org')
+})

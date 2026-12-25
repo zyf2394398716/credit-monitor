@@ -3,12 +3,15 @@ use crate::clock;
 use crate::model::{Snapshot, Window};
 use std::collections::HashMap;
 use std::fs::{self, File};
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 const CHUNK: u64 = 256 * 1024;
-const MAX_FILES: usize = 20;
+/// 日志开头那行带着整段系统提示词，有几万字节
+const MAX_FIRST_LINE: u64 = 4 * 1024 * 1024;
+const MAX_FILES: usize = 500;
+const MAX_FILES_PER_ACCOUNT: usize = 10;
 
 type Stamp = (SystemTime, u64);
 
@@ -16,6 +19,7 @@ pub struct Reader {
     root: PathBuf,
     /// 没变过的日志不重读
     seen: HashMap<PathBuf, (Stamp, Option<Snapshot>)>,
+    accounts: HashMap<PathBuf, Option<String>>,
 }
 
 fn collect(dir: &Path, out: &mut Vec<(Stamp, PathBuf)>) {
@@ -63,7 +67,24 @@ fn parse(line: &[u8]) -> Option<Snapshot> {
             })
         })
         .collect();
-    (!windows.is_empty()).then_some(Snapshot { account: None, observed_at, windows })
+    let plan = limits.get("plan_type").and_then(|v| v.as_str()).map(Into::into);
+    (!windows.is_empty()).then_some(Snapshot { account: None, plan, observed_at, windows })
+}
+
+/// 日志第一行写着创建这个会话的账号编号。第一行还没写完时返回外层的 None。
+fn account_in(path: &Path) -> Option<Option<String>> {
+    let mut line = Vec::new();
+    BufReader::new(File::open(path).ok()?.take(MAX_FIRST_LINE)).read_until(b'\n', &mut line).ok()?;
+    if line.last() != Some(&b'\n') && (line.len() as u64) < MAX_FIRST_LINE {
+        return None;
+    }
+    let row: serde_json::Value = serde_json::from_slice(&line).unwrap_or_default();
+    let id = |key: &str| row["payload"][key].as_str().filter(|id| !id.is_empty()).map(String::from);
+    // 团队套餐里多人共用一个账号编号，要加上用户编号才分得开
+    Some(id("creator_account_id").map(|account| match id("creator_user_id") {
+        Some(user) => format!("{account}/{user}"),
+        None => account,
+    }))
 }
 
 /// 日志可能很大，从末尾往前找最后一条额度记录。
@@ -101,10 +122,11 @@ fn last_in(path: &Path) -> Option<Snapshot> {
 
 impl Reader {
     pub fn new(root: PathBuf) -> Reader {
-        Reader { root, seen: HashMap::new() }
+        Reader { root, seen: HashMap::new(), accounts: HashMap::new() }
     }
 
-    pub fn latest(&mut self) -> Option<Snapshot> {
+    /// 每个账号最近的一条记录
+    pub fn latest(&mut self) -> Vec<Snapshot> {
         let mut files = Vec::new();
         for dir in ["sessions", "archived_sessions"] {
             collect(&self.root.join(dir), &mut files);
@@ -112,14 +134,29 @@ impl Reader {
         files.sort_by(|a, b| b.0.cmp(&a.0));
         files.truncate(MAX_FILES);
         let mut old = std::mem::take(&mut self.seen);
+        let mut old_accounts = std::mem::take(&mut self.accounts);
+        let mut scanned: HashMap<Option<String>, usize> = HashMap::new();
+        let mut newest: HashMap<Option<String>, Snapshot> = HashMap::new();
         for (stamp, path) in files {
+            let Some(account) = old_accounts.remove(&path).or_else(|| account_in(&path)) else { continue };
+            self.accounts.insert(path.clone(), account.clone());
+            let count = scanned.entry(account.clone()).or_default();
+            *count += 1;
+            if *count > MAX_FILES_PER_ACCOUNT {
+                continue;
+            }
             let hit = match old.remove(&path) {
                 Some((before, hit)) if before == stamp => hit,
-                _ => last_in(&path),
+                _ => last_in(&path).map(|s| Snapshot { account: account.clone(), ..s }),
             };
+            if let Some(hit) = &hit {
+                if newest.get(&account).is_none_or(|s| s.observed_at < hit.observed_at) {
+                    newest.insert(account, hit.clone());
+                }
+            }
             self.seen.insert(path, (stamp, hit));
         }
-        self.seen.values().filter_map(|(_, hit)| hit.as_ref()).max_by(|a, b| a.observed_at.cmp(&b.observed_at)).cloned()
+        newest.into_values().collect()
     }
 }
 
@@ -138,15 +175,25 @@ mod tests {
         fs::create_dir_all(&day).unwrap();
         let filler = format!(r#"{{"text":"{}"}}"#, "额".repeat(300_000));
         let empty = r#"{"timestamp":"2026-12-24T11:40:00Z","payload":{"rate_limits":{"primary":null,"secondary":null}}}"#;
-        let a = [&row("2026-12-24T10:00:00Z", "codex", 20), &row("2026-12-24T11:00:00Z", "codex", 42), &filler, &row("2026-12-24T11:30:00Z", "other", 99), empty, r#"{"rate_limits" 写到一半"#].join("\n");
+        let meta = |id: &str| format!(r#"{{"type":"session_meta","payload":{{"creator_account_id":"{id}","creator_user_id":"u"}}}}"#);
+        let a = [&meta("one"), &row("2026-12-24T10:00:00Z", "codex", 20), &row("2026-12-24T11:00:00Z", "codex", 42), &filler, &row("2026-12-24T11:30:00Z", "other", 99), empty, r#"{"rate_limits" 写到一半"#].join("\n");
         fs::write(day.join("a.jsonl"), a).unwrap();
-        fs::write(day.join("b.jsonl"), row("2026-12-24T09:00:00Z", "codex", 5)).unwrap();
+        fs::write(day.join("b.jsonl"), format!("{}\n{}", meta("one"), row("2026-12-24T09:00:00Z", "codex", 5))).unwrap();
         let mut reader = Reader::new(root.clone());
-        let got = reader.latest().unwrap();
+        let all = reader.latest();
+        assert_eq!(all.len(), 1);
+        let got = &all[0];
+        assert_eq!(got.account.as_deref(), Some("one/u"));
         assert_eq!((got.observed_at.as_str(), got.windows[0].used_percent, got.windows[1].used_percent), ("2026-12-24T11:00:00Z", 42.0, 11.0));
-        fs::write(day.join("b.jsonl"), row("2026-12-24T12:00:00Z", "codex", 50)).unwrap();
-        assert_eq!(reader.latest().unwrap().windows[0].used_percent, 50.0);
+        fs::write(day.join("b.jsonl"), format!("{}\n{}", meta("one"), row("2026-12-24T12:00:00Z", "codex", 50))).unwrap();
+        // 另一个账号的旧记录不会被盖掉
+        fs::write(day.join("c.jsonl"), format!("{}\n{}", meta("two"), row("2026-12-23T12:00:00Z", "codex", 7))).unwrap();
+        // 第一行还没写完的日志先跳过
+        fs::write(day.join("d.jsonl"), r#"{"type":"session_meta","payl"#).unwrap();
+        let mut used: Vec<_> = reader.latest().iter().map(|s| (s.account.clone().unwrap(), s.windows[0].used_percent)).collect();
+        used.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(used, [("one/u".to_string(), 50.0), ("two/u".to_string(), 7.0)]);
         fs::remove_dir_all(&root).unwrap();
-        assert!(reader.latest().is_none());
+        assert!(reader.latest().is_empty());
     }
 }

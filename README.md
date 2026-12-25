@@ -66,7 +66,7 @@ cargo build --release; Copy-Item target\release\credit-monitor.exe .
 
 **2. 接入 Claude**
 
-先把 [`register.ts`](claude-plugin/credit-recorder/hooks/register.ts) 里的 `OUT` 改成你的路径，再在 `~/.claude/settings.json` 里加上：
+先把 [`register.ts`](claude-plugin/credit-recorder/hooks/register.ts) 里的 `DATA` 改成你的路径，再在 `~/.claude/settings.json` 里加上：
 
 ```json
 {
@@ -78,7 +78,7 @@ cargo build --release; Copy-Item target\release\credit-monitor.exe .
 
 **3. 接入 Antigravity**
 
-把官方 Antigravity CLI 放到 `tools/agy.exe`，再新建 `~/.gemini/config/hooks.json`：
+把官方 Antigravity CLI 放到 `tools/agy.exe`。它只在每次对话结束后运行几秒，查完额度就退出，不会常驻。再新建 `~/.gemini/config/hooks.json`：
 
 ```json
 {
@@ -94,7 +94,14 @@ cargo build --release; Copy-Item target\release\credit-monitor.exe .
 }
 ```
 
-最多支持两个谷歌账号，换账号对话一次就会出现。
+## 多个账号
+
+三家都支持多个账号。切换账号后照常用一次，它就会多出一行，各记各的。
+
+- **改名和排序**：编辑 `data/names.json`。`name` 是显示的名字，条目的先后就是同一家里的显示顺序。
+- **怎么分辨**：GPT 用会话日志里的账号编号，Claude 和 Antigravity 用当前登录的邮箱。这些只存在本机。
+- **一个已知的限制**：GPT 的日志只写了会话是哪个账号创建的。换账号后请新建会话；接着聊旧会话的话，额度会记到原来的账号上。
+- 超过 30 天没用的账号会自动隐藏，再用一次就回来。
 
 ## 快捷键和设置
 
@@ -113,3 +120,7 @@ cargo build --release; Copy-Item target\release\credit-monitor.exe .
 ## 构建者
 
 由 [@zyf2394398716](https://github.com/zyf2394398716) 和 [Claude](https://claude.com/claude-code) 一起设计和编写。
+
+## 许可证
+
+[MIT](LICENSE)

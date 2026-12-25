@@ -4,6 +4,8 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
 const STALE_AFTER: i64 = 3600;
+/// 这么久没用过的账号不再显示，除非它是这家唯一的账号
+const FORGET_AFTER: i64 = 30 * 86400;
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
@@ -21,6 +23,8 @@ pub struct Window {
 pub struct Snapshot {
     #[serde(default)]
     pub account: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan: Option<String>,
     pub observed_at: String,
     pub windows: Vec<Window>,
 }
@@ -74,8 +78,28 @@ impl Limit {
 pub enum Provider {
     Gpt,
     Claude,
-    Google1,
-    Google2,
+    Google,
+}
+
+impl Provider {
+    fn key(self) -> &'static str {
+        ["gpt", "claude", "google"][self as usize]
+    }
+
+    fn name(self) -> &'static str {
+        ["GPT", "Claude", "Google"][self as usize]
+    }
+
+    fn hint(self) -> &'static str {
+        ["用一次 Codex 就会出现", "在 Code 里完成一轮对话后出现", "在 Antigravity 完成一次对话后出现"][self as usize]
+    }
+}
+
+/// 账号的显示名，保存在 data/names.json，顺序就是显示顺序，可以手动改名和调序。
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
+struct Name {
+    id: String,
+    name: String,
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -96,21 +120,60 @@ fn group_name(raw: &str) -> &str {
     }
 }
 
-fn read(path: PathBuf) -> Result<Option<Snapshot>, String> {
-    match std::fs::read_to_string(path) {
-        Ok(text) => serde_json::from_str(&text).map(Some).map_err(|_| "记录文件读不懂".into()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e.to_string()),
-    }
+type Record = Result<Snapshot, String>;
+
+/// 读出某一家的所有账号记录：`claude-*.json`、`google-1.json` 等。
+fn read_all(data: &Path, provider: Provider) -> Vec<Record> {
+    let mut files: Vec<PathBuf> = std::fs::read_dir(data)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().is_some_and(|e| e == "json"))
+        .filter(|path| path.file_stem().and_then(|s| s.to_str()).is_some_and(|s| s.split('-').next() == Some(provider.key())))
+        .collect();
+    files.sort();
+    let read = |path: &PathBuf| -> Record {
+        let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+        serde_json::from_str(&text).map_err(|_| "记录文件读不懂".into())
+    };
+    files.iter().map(read).collect()
 }
 
-fn rows(provider: Provider, title: &str, hint: &'static str, snapshot: Result<Option<Snapshot>, String>, now: i64) -> Vec<Row> {
-    let blank = |detail: String| Row { provider, title: title.into(), detail, limits: [None, None], hint };
-    let snapshot = match snapshot {
-        Ok(Some(s)) if !s.windows.is_empty() => s,
-        Ok(_) => return vec![blank(String::new())],
-        Err(message) => return vec![blank(message)],
+/// 去掉认不出账号的旧记录和很久没用的账号，但每家至少留一条。
+fn relevant(mut all: Vec<Snapshot>, now: i64) -> Vec<Snapshot> {
+    all.retain(|s| !s.windows.is_empty());
+    if all.iter().any(|s| s.account.is_some()) {
+        all.retain(|s| s.account.is_some());
+    }
+    let seen = |s: &Snapshot| clock::parse(&s.observed_at).unwrap_or(0);
+    let newest = all.iter().map(seen).max().unwrap_or(0);
+    all.retain(|s| seen(s) == newest || now - seen(s) < FORGET_AFTER);
+    all
+}
+
+/// 找到账号在名单里的位置；第一次见到就排到最后，并起一个不重复的名字。
+fn place_in(names: &mut Vec<Name>, provider: Provider, account: &str) -> usize {
+    let id = format!("{}:{account}", provider.key());
+    if let Some(at) = names.iter().position(|n| n.id == id) {
+        return at;
+    }
+    let base = match provider {
+        Provider::Google => account.split('@').next().unwrap_or(account),
+        _ => provider.name(),
     };
+    let is_free = |name: &str| names.iter().all(|n| n.name != name);
+    let name = std::iter::once(base.to_string()).chain((2..).map(|n| format!("{base} {n}"))).find(|name| is_free(name)).unwrap_or_default();
+    names.push(Name { id, name });
+    names.len() - 1
+}
+
+fn capitalized(text: &str) -> String {
+    let mut chars = text.chars();
+    chars.next().map(|c| c.to_uppercase().chain(chars).collect()).unwrap_or_default()
+}
+
+fn rows(provider: Provider, title: &str, snapshot: &Snapshot, now: i64) -> Vec<Row> {
     let mut groups: Vec<Option<String>> = Vec::new();
     for w in &snapshot.windows {
         if !groups.contains(&w.group) {
@@ -121,24 +184,52 @@ fn rows(provider: Provider, title: &str, hint: &'static str, snapshot: Result<Op
         .iter()
         .map(|group| {
             let pick = |id: &str| snapshot.windows.iter().find(|w| w.id == id && w.group == *group).and_then(|w| Limit::new(w, now));
-            let detail = match group {
-                Some(name) => group_name(name).to_string(),
-                None => snapshot.account.clone().unwrap_or_default(),
+            let detail = match (group, &snapshot.plan, &snapshot.account) {
+                (Some(name), ..) => group_name(name).to_string(),
+                (None, Some(plan), _) => capitalized(plan),
+                (None, None, Some(account)) => account.split('@').next().unwrap_or_default().to_string(),
+                _ => String::new(),
             };
-            let title = match (&snapshot.account, group) {
-                (Some(account), Some(_)) => account.split('@').next().unwrap_or(title).to_string(),
-                _ => title.to_string(),
-            };
-            Row { provider, title, detail, limits: [pick("five_hour"), pick("weekly")], hint }
+            Row { provider, title: title.into(), detail, limits: [pick("five_hour"), pick("weekly")], hint: "" }
         })
         .collect()
 }
 
 pub fn load(data: &Path, codex: &mut codex::Reader, now: i64) -> Vec<Row> {
-    let mut out = rows(Provider::Gpt, "GPT", "用一次 Codex 就会出现", Ok(codex.latest()), now);
-    out.extend(rows(Provider::Claude, "Claude", "在 Code 里完成一轮对话后出现", read(data.join("claude.json")), now));
-    out.extend(rows(Provider::Google1, "Google 1", "在 Antigravity 完成一次对话后出现", read(data.join("google-1.json")), now));
-    out.extend(rows(Provider::Google2, "Google 2", "换这个账号在 Antigravity 对话一次后出现", read(data.join("google-2.json")), now));
+    let file = data.join("names.json");
+    let saved = std::fs::read_to_string(&file).ok();
+    let known: Option<Vec<Name>> = saved.as_ref().and_then(|text| serde_json::from_str(text).ok());
+    // 正在手动编辑、暂时读不懂时，不要覆盖它
+    let is_writable = saved.is_none() || known.is_some();
+    let known = known.unwrap_or_default();
+    let mut names = known.clone();
+    let mut out = Vec::new();
+    for provider in [Provider::Gpt, Provider::Claude, Provider::Google] {
+        let records = match provider {
+            Provider::Gpt => codex.latest().into_iter().map(Ok).collect(),
+            _ => read_all(data, provider),
+        };
+        let broken: Vec<String> = records.iter().filter_map(|r| r.as_ref().err().cloned()).collect();
+        let mut accounts: Vec<(usize, Snapshot)> = relevant(records.into_iter().flatten().collect(), now)
+            .into_iter()
+            .map(|s| (s.account.as_deref().map_or(usize::MAX, |a| place_in(&mut names, provider, a)), s))
+            .collect();
+        accounts.sort_by_key(|(at, _)| *at);
+        let is_empty = accounts.is_empty() && broken.is_empty();
+        for (at, snapshot) in &accounts {
+            out.extend(rows(provider, names.get(*at).map_or(provider.name(), |n| &n.name), snapshot, now));
+        }
+        let blank = |detail: String, hint| Row { provider, title: provider.name().into(), detail, limits: [None, None], hint };
+        out.extend(broken.into_iter().map(|message| blank(message, "")));
+        if is_empty {
+            out.push(blank(String::new(), provider.hint()));
+        }
+    }
+    if is_writable && names != known {
+        if let Ok(text) = serde_json::to_string_pretty(&names) {
+            let _ = std::fs::write(file, text);
+        }
+    }
     out
 }
 
@@ -175,6 +266,7 @@ mod tests {
         let now = 1_798_000_000;
         let snapshot = Snapshot {
             account: Some("someone@example.com".into()),
+            plan: None,
             observed_at: clock::format(now),
             windows: vec![
                 window("weekly", Some("Gemini Models"), 10.0, now + 9000, now),
@@ -182,10 +274,40 @@ mod tests {
                 window("weekly", Some("Claude and GPT models"), 80.0, now + 9000, now),
             ],
         };
-        let got = rows(Provider::Google1, "Google 1", "", Ok(Some(snapshot)), now);
+        let got = rows(Provider::Google, "someone", &snapshot, now);
         assert_eq!(got.iter().map(|r| (r.title.as_str(), r.detail.as_str())).collect::<Vec<_>>(), [("someone", "Gemini"), ("someone", "Claude / GPT")]);
         assert!(got[1].limits[0].is_none());
         assert_eq!(tightest(&got), Some((1, 1, 20.0)));
-        assert_eq!(rows(Provider::Gpt, "GPT", "", Err("坏了".into()), now)[0].detail, "坏了");
+    }
+
+    #[test]
+    fn many_accounts_keep_order_and_names() {
+        let now = 1_798_000_000;
+        let data = std::env::temp_dir().join(format!("credit-accounts-{}", std::process::id()));
+        std::fs::create_dir_all(&data).unwrap();
+        let save = |file: &str, account: Option<&str>, age: i64| {
+            let snapshot = Snapshot { account: account.map(Into::into), plan: None, observed_at: clock::format(now - age), windows: vec![window("weekly", None, 10.0, now + 9000, now - age)] };
+            std::fs::write(data.join(file), serde_json::to_string(&snapshot).unwrap()).unwrap();
+        };
+        let mut codex = codex::Reader::new(data.join("none"));
+        let mut shown = || load(&data, &mut codex, now).iter().map(|r| format!("{}/{}", r.title, r.detail)).collect::<Vec<_>>();
+        save("claude.json", None, 0);
+        assert_eq!(shown(), ["GPT/", "Claude/", "Google/"]);
+        // 认出账号后，旧的无名记录让位
+        save("claude-z.json", Some("z@example.com"), 0);
+        assert_eq!(shown(), ["GPT/", "Claude/z", "Google/"]);
+        save("claude-a.json", Some("a@example.com"), 0);
+        save("google-1.json", Some("me@example.com"), 0);
+        save("google-2.json", Some("me@example.org"), 0);
+        assert_eq!(shown(), ["GPT/", "Claude/z", "Claude 2/a", "me/me", "me 2/me"]);
+        let names = std::fs::read_to_string(data.join("names.json")).unwrap();
+        std::fs::write(data.join("names.json"), names.replace("Claude 2", "工作")).unwrap();
+        save("claude-z.json", Some("z@example.com"), 40 * 86400);
+        std::fs::write(data.join("google-2.json"), "坏了").unwrap();
+        assert_eq!(shown(), ["GPT/", "工作/a", "me/me", "Google/记录文件读不懂"]);
+        std::fs::write(data.join("names.json"), "[写到一半").unwrap();
+        shown();
+        assert_eq!(std::fs::read_to_string(data.join("names.json")).unwrap(), "[写到一半");
+        std::fs::remove_dir_all(&data).unwrap();
     }
 }

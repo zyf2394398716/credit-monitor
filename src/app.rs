@@ -151,7 +151,10 @@ impl App {
     }
 
     fn scale(&self) -> f32 {
-        unsafe { GetDpiForWindow(self.hwnd) as f32 / 96.0 }
+        // 账号多到放不下时窗口会整体缩小，所以按实际宽度算
+        let mut area = RECT::default();
+        let _ = unsafe { GetClientRect(self.hwnd, &mut area) };
+        area.right.max(1) as f32 / view::WIDTH
     }
 
     fn is_dark(&self) -> bool {
@@ -389,7 +392,8 @@ fn place(hwnd: HWND, saved: Option<(i32, i32)>, rows: usize) -> RECT {
         if GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi, &mut _dpi_y).is_err() {
             dpi = GetDpiForWindow(hwnd);
         }
-        let scale = dpi as f32 / 96.0;
+        let room = (info.rcWork.bottom - info.rcWork.top) as f32 / (view::height(rows) + 32.0);
+        let scale = (dpi as f32 / 96.0).min(room);
         let (w, h) = ((view::WIDTH * scale).round() as i32, (view::height(rows) * scale).round() as i32);
         let (work, gap) = (info.rcWork, (16.0 * scale) as i32);
         let (x, y) = if is_saved { saved.unwrap_or_default() } else { (work.right - w - gap, work.bottom - h - gap) };

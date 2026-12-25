@@ -148,7 +148,8 @@ struct Palette {
     muted: Color,
     line: Color,
     alert: Color,
-    hues: [Color; 4],
+    /// GPT、Claude、Google
+    hues: [Color; 3],
 }
 
 const DARK: Palette = Palette {
@@ -158,7 +159,7 @@ const DARK: Palette = Palette {
     muted: rgb(0x8AA3A6),
     line: rgb(0x223941),
     alert: rgb(0xFF6464),
-    hues: [rgb(0x5FD3B0), rgb(0xEBA370), rgb(0x7FB0FF), rgb(0xC2A2FF)],
+    hues: [rgb(0x5FD3B0), rgb(0xEBA370), rgb(0x7FB0FF)],
 };
 
 const LIGHT: Palette = Palette {
@@ -168,7 +169,7 @@ const LIGHT: Palette = Palette {
     muted: rgb(0x53696E),
     line: rgb(0xCFDBD9),
     alert: rgb(0xC42B2B),
-    hues: [rgb(0x0B8A6A), rgb(0xBC6227), rgb(0x2C69D1), rgb(0x7A54CF)],
+    hues: [rgb(0x0B8A6A), rgb(0xBC6227), rgb(0x2C69D1)],
 };
 
 /// 托盘图标用的颜色，0–255
@@ -294,6 +295,21 @@ impl Pen<'_> {
         }
     }
 
+    /// 名字太长时截短，免得压到右边的数字
+    fn fit(&self, text: &str, size: f32) -> Result<String> {
+        const ROOM: f32 = COLUMNS[0] - PAD - 14.0;
+        let mut kept: Vec<char> = text.chars().collect();
+        loop {
+            let shown: String = kept.iter().collect::<String>() + if kept.len() < text.chars().count() { "…" } else { "" };
+            let wide: Vec<u16> = shown.encode_utf16().collect();
+            let mut metrics = DWRITE_TEXT_METRICS::default();
+            unsafe { self.kit.write.CreateTextLayout(&wide, &self.kit.format(Font::Regular, size)?, 4096.0, 200.0)?.GetMetrics(&mut metrics)? };
+            if metrics.width <= ROOM || kept.pop().is_none() {
+                return Ok(shown);
+            }
+        }
+    }
+
     fn fill(&self, area: Area, radius: f32, color: Color) {
         let shape = D2D1_ROUNDED_RECT { rect: area.rect(), radiusX: radius, radiusY: radius };
         unsafe { self.target.FillRoundedRectangle(&shape, self.ink(color)) };
@@ -344,12 +360,12 @@ impl Pen<'_> {
         }
         for (r, row) in s.rows.iter().enumerate() {
             let y = TOP + r as f32 * ROW;
-            let is_new = r == 0 || s.rows[r - 1].provider != row.provider;
+            let is_new = r == 0 || (s.rows[r - 1].provider, &s.rows[r - 1].title) != (row.provider, &row.title);
             if is_new {
                 self.fill(Area::new(PAD, y, WIDTH - PAD * 2.0, 1.0), 0.0, p.line);
-                self.text(&row.title, Font::Regular, 16.0, p.text, Align::Left, PAD, y + 35.0)?;
+                self.text(&self.fit(&row.title, 16.0)?, Font::Regular, 16.0, p.text, Align::Left, PAD, y + 35.0)?;
             }
-            self.text(&row.detail, Font::Regular, 12.0, p.muted, Align::Left, PAD, y + if is_new { 54.0 } else { 35.0 })?;
+            self.text(&self.fit(&row.detail, 12.0)?, Font::Regular, 12.0, p.muted, Align::Left, PAD, y + if is_new { 54.0 } else { 35.0 })?;
             if row.limits.iter().all(Option::is_none) {
                 self.text(row.hint, Font::Regular, 13.0, p.muted, Align::Left, COLUMNS[0], y + 35.0)?;
             }
@@ -489,7 +505,7 @@ const PERIODS: [&str; 2] = ["5 小时", "每周"];
 
 pub fn name(row: &Row) -> String {
     match row.provider {
-        Provider::Google1 | Provider::Google2 => format!("{} {}", row.title, row.detail),
+        Provider::Google => format!("{} {}", row.title, row.detail),
         _ => row.title.clone(),
     }
 }
