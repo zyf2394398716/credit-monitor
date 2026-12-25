@@ -1,0 +1,1 @@
+{ "name": "credit-recorder", "version": "0.1.0", "description": "每轮对话后把 Claude 套餐额度记到本地，供额度看板读取" }
