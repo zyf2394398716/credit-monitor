@@ -74,24 +74,32 @@ impl Limit {
     }
 }
 
+/// 看板上的一列，顺序就是从左到右的顺序
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Provider {
-    Gpt,
     Claude,
+    Gpt,
     Google,
 }
 
+pub const PROVIDERS: [Provider; 3] = [Provider::Claude, Provider::Gpt, Provider::Google];
+
 impl Provider {
     fn key(self) -> &'static str {
-        ["gpt", "claude", "google"][self as usize]
+        ["claude", "gpt", "google"][self as usize]
     }
 
-    fn name(self) -> &'static str {
-        ["GPT", "Claude", "Google"][self as usize]
+    pub fn name(self) -> &'static str {
+        ["Claude", "OpenAI", "Google"][self as usize]
+    }
+
+    /// 额度是在哪个工具里记到的
+    pub fn tool(self) -> &'static str {
+        ["Claude Code", "Codex", "Antigravity"][self as usize]
     }
 
     fn hint(self) -> &'static str {
-        ["用一次 Codex 就会出现", "在 Code 里完成一轮对话后出现", "在 Antigravity 完成一次对话后出现"][self as usize]
+        ["在 Code 里完成一轮对话后出现", "用一次 Codex 就会出现", "在 Antigravity 完成一次对话后出现"][self as usize]
     }
 }
 
@@ -105,8 +113,11 @@ struct Name {
 #[derive(Clone, PartialEq, Debug)]
 pub struct Row {
     pub provider: Provider,
+    /// 账号
     pub title: String,
     pub detail: String,
+    /// 同一账号里分开计算的模型组，只有 Google 有
+    pub group: String,
     /// 5 小时、每周
     pub limits: [Option<Limit>; 2],
     pub hint: &'static str,
@@ -153,19 +164,31 @@ fn relevant(mut all: Vec<Snapshot>, now: i64) -> Vec<Snapshot> {
 }
 
 /// 找到账号在名单里的位置；第一次见到就排到最后，并起一个不重复的名字。
-fn place_in(names: &mut Vec<Name>, provider: Provider, account: &str) -> usize {
+fn place_in(names: &mut Vec<Name>, provider: Provider, account: &str, plan: Option<&str>) -> usize {
     let id = format!("{}:{account}", provider.key());
-    if let Some(at) = names.iter().position(|n| n.id == id) {
+    let at = names.iter().position(|n| n.id == id);
+    // 0.3 版自动起的“GPT 2”“Claude”和列名重复，换成新的默认名
+    let is_old = |name: &str| ["GPT", "Claude"].iter().any(|old| name.strip_prefix(old).is_some_and(|n| n.trim_start().chars().all(|c| c.is_ascii_digit())));
+    if let Some(at) = at.filter(|&at| !is_old(&names[at].name)) {
         return at;
     }
-    let base = match provider {
-        Provider::Google => account.split('@').next().unwrap_or(account),
-        _ => provider.name(),
+    let base = match (account.split_once('@'), plan) {
+        (Some((local, _)), _) => local.to_string(),
+        (None, Some(plan)) => capitalized(plan),
+        (None, None) => "账号".into(),
     };
-    let is_free = |name: &str| names.iter().all(|n| n.name != name);
-    let name = std::iter::once(base.to_string()).chain((2..).map(|n| format!("{base} {n}"))).find(|name| is_free(name)).unwrap_or_default();
-    names.push(Name { id, name });
-    names.len() - 1
+    let is_free = |name: &str| names.iter().all(|n| n.name != name || n.id.split(':').next() != Some(provider.key()));
+    let name = std::iter::once(base.clone()).chain((2..).map(|n| format!("{base} {n}"))).find(|name| is_free(name)).unwrap_or_default();
+    match at {
+        Some(at) => {
+            names[at].name = name;
+            at
+        }
+        None => {
+            names.push(Name { id, name });
+            names.len() - 1
+        }
+    }
 }
 
 fn capitalized(text: &str) -> String {
@@ -184,13 +207,20 @@ fn rows(provider: Provider, title: &str, snapshot: &Snapshot, now: i64) -> Vec<R
         .iter()
         .map(|group| {
             let pick = |id: &str| snapshot.windows.iter().find(|w| w.id == id && w.group == *group).and_then(|w| Limit::new(w, now));
-            let detail = match (group, &snapshot.plan, &snapshot.account) {
-                (Some(name), ..) => group_name(name).to_string(),
-                (None, Some(plan), _) => capitalized(plan),
-                (None, None, Some(account)) => account.split('@').next().unwrap_or_default().to_string(),
+            let detail = match (&snapshot.plan, &snapshot.account) {
+                (Some(plan), _) => capitalized(plan),
+                (None, Some(account)) => account.split('@').next().unwrap_or_default().to_string(),
                 _ => String::new(),
             };
-            Row { provider, title: title.into(), detail, limits: [pick("five_hour"), pick("weekly")], hint: "" }
+            Row {
+                provider,
+                title: title.into(),
+                // 没改过名时两者相同，不必写两遍
+                detail: if detail == title { String::new() } else { detail },
+                group: group.as_deref().map(group_name).unwrap_or_default().into(),
+                limits: [pick("five_hour"), pick("weekly")],
+                hint: "",
+            }
         })
         .collect()
 }
@@ -204,7 +234,7 @@ pub fn load(data: &Path, codex: &mut codex::Reader, now: i64) -> Vec<Row> {
     let known = known.unwrap_or_default();
     let mut names = known.clone();
     let mut out = Vec::new();
-    for provider in [Provider::Gpt, Provider::Claude, Provider::Google] {
+    for provider in PROVIDERS {
         let records = match provider {
             Provider::Gpt => codex.latest().into_iter().map(Ok).collect(),
             _ => read_all(data, provider),
@@ -212,14 +242,14 @@ pub fn load(data: &Path, codex: &mut codex::Reader, now: i64) -> Vec<Row> {
         let broken: Vec<String> = records.iter().filter_map(|r| r.as_ref().err().cloned()).collect();
         let mut accounts: Vec<(usize, Snapshot)> = relevant(records.into_iter().flatten().collect(), now)
             .into_iter()
-            .map(|s| (s.account.as_deref().map_or(usize::MAX, |a| place_in(&mut names, provider, a)), s))
+            .map(|s| (s.account.as_deref().map_or(usize::MAX, |a| place_in(&mut names, provider, a, s.plan.as_deref())), s))
             .collect();
         accounts.sort_by_key(|(at, _)| *at);
         let is_empty = accounts.is_empty() && broken.is_empty();
         for (at, snapshot) in &accounts {
-            out.extend(rows(provider, names.get(*at).map_or(provider.name(), |n| &n.name), snapshot, now));
+            out.extend(rows(provider, names.get(*at).map_or("当前账号", |n| &n.name), snapshot, now));
         }
-        let blank = |detail: String, hint| Row { provider, title: provider.name().into(), detail, limits: [None, None], hint };
+        let blank = |detail: String, hint| Row { provider, title: String::new(), detail, group: String::new(), limits: [None, None], hint };
         out.extend(broken.into_iter().map(|message| blank(message, "")));
         if is_empty {
             out.push(blank(String::new(), provider.hint()));
@@ -275,7 +305,7 @@ mod tests {
             ],
         };
         let got = rows(Provider::Google, "someone", &snapshot, now);
-        assert_eq!(got.iter().map(|r| (r.title.as_str(), r.detail.as_str())).collect::<Vec<_>>(), [("someone", "Gemini"), ("someone", "Claude / GPT")]);
+        assert_eq!(got.iter().map(|r| (r.title.as_str(), r.group.as_str())).collect::<Vec<_>>(), [("someone", "Gemini"), ("someone", "Claude / GPT")]);
         assert!(got[1].limits[0].is_none());
         assert_eq!(tightest(&got), Some((1, 1, 20.0)));
     }
@@ -290,21 +320,23 @@ mod tests {
             std::fs::write(data.join(file), serde_json::to_string(&snapshot).unwrap()).unwrap();
         };
         let mut codex = codex::Reader::new(data.join("none"));
-        let mut shown = || load(&data, &mut codex, now).iter().map(|r| format!("{}/{}", r.title, r.detail)).collect::<Vec<_>>();
+        let mut shown = || load(&data, &mut codex, now).iter().map(|r| format!("{} {}/{}", r.provider.name(), r.title, r.detail)).collect::<Vec<_>>();
         save("claude.json", None, 0);
-        assert_eq!(shown(), ["GPT/", "Claude/", "Google/"]);
+        assert_eq!(shown(), ["Claude 当前账号/", "OpenAI /", "Google /"]);
         // 认出账号后，旧的无名记录让位
         save("claude-z.json", Some("z@example.com"), 0);
-        assert_eq!(shown(), ["GPT/", "Claude/z", "Google/"]);
+        assert_eq!(shown(), ["Claude z/", "OpenAI /", "Google /"]);
         save("claude-a.json", Some("a@example.com"), 0);
         save("google-1.json", Some("me@example.com"), 0);
         save("google-2.json", Some("me@example.org"), 0);
-        assert_eq!(shown(), ["GPT/", "Claude/z", "Claude 2/a", "me/me", "me 2/me"]);
+        assert_eq!(shown(), ["Claude z/", "Claude a/", "OpenAI /", "Google me/", "Google me 2/me"]);
         let names = std::fs::read_to_string(data.join("names.json")).unwrap();
-        std::fs::write(data.join("names.json"), names.replace("Claude 2", "工作")).unwrap();
+        std::fs::write(data.join("names.json"), names.replace("\"a\"", "\"工作\"").replace("\"z\"", "\"Claude 2\"")).unwrap();
+        // 改过的名字保留，旧版自动起的名字换掉
+        assert_eq!(shown()[..2], ["Claude z/", "Claude 工作/a"]);
         save("claude-z.json", Some("z@example.com"), 40 * 86400);
         std::fs::write(data.join("google-2.json"), "坏了").unwrap();
-        assert_eq!(shown(), ["GPT/", "工作/a", "me/me", "Google/记录文件读不懂"]);
+        assert_eq!(shown(), ["Claude 工作/a", "OpenAI /", "Google me/", "Google /记录文件读不懂"]);
         std::fs::write(data.join("names.json"), "[写到一半").unwrap();
         shown();
         assert_eq!(std::fs::read_to_string(data.join("names.json")).unwrap(), "[写到一半");

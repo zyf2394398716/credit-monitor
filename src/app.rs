@@ -173,7 +173,7 @@ impl App {
     /// 重读本地记录。返回行数是否变了。
     fn reload(&mut self) -> bool {
         let rows = model::load(&self.data, &mut self.codex, clock::now());
-        let is_resized = rows.len() != self.rows.len();
+        let is_resized = view::height(&rows) != view::height(&self.rows);
         self.rows = rows;
         self.update_tray();
         is_resized
@@ -335,7 +335,7 @@ impl App {
     fn spot(&self, at: LPARAM) -> Option<Spot> {
         let scale = self.scale();
         let (x, y) = (at.0 as i16 as f32 / scale, (at.0 >> 16) as i16 as f32 / scale);
-        view::hit(self.page, self.rows.len(), x, y)
+        view::hit(self.page, &self.rows, x, y)
     }
 
     fn elapsed(&self) -> f32 {
@@ -378,7 +378,7 @@ impl App {
 }
 
 /// 窗口该在的位置：上次放的地方；没放过或屏幕变了就贴着托盘那一角。
-fn place(hwnd: HWND, saved: Option<(i32, i32)>, rows: usize) -> RECT {
+fn place(hwnd: HWND, saved: Option<(i32, i32)>, height: f32) -> RECT {
     unsafe {
         let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
         let monitor = match saved {
@@ -392,9 +392,9 @@ fn place(hwnd: HWND, saved: Option<(i32, i32)>, rows: usize) -> RECT {
         if GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi, &mut _dpi_y).is_err() {
             dpi = GetDpiForWindow(hwnd);
         }
-        let room = (info.rcWork.bottom - info.rcWork.top) as f32 / (view::height(rows) + 32.0);
+        let room = (info.rcWork.bottom - info.rcWork.top) as f32 / (height + 32.0);
         let scale = (dpi as f32 / 96.0).min(room);
-        let (w, h) = ((view::WIDTH * scale).round() as i32, (view::height(rows) * scale).round() as i32);
+        let (w, h) = ((view::WIDTH * scale).round() as i32, (height * scale).round() as i32);
         let (work, gap) = (info.rcWork, (16.0 * scale) as i32);
         let (x, y) = if is_saved { saved.unwrap_or_default() } else { (work.right - w - gap, work.bottom - h - gap) };
         let x = x.min(work.right - w).max(work.left);
@@ -408,17 +408,17 @@ fn apply(hwnd: HWND, then: Then) {
         match then {
             Then::Nothing => {}
             Then::Show => {
-                let Some((saved, rows, is_pinned)) = with(|a| {
+                let Some((saved, height, is_pinned)) = with(|a| {
                     if !IsWindowVisible(a.hwnd).as_bool() {
                         a.reload();
                         a.autostart = settings::autostart();
                         a.opened = Instant::now();
                     }
-                    (a.settings.position, a.rows.len(), a.settings.pinned)
+                    (a.settings.position, view::height(&a.rows), a.settings.pinned)
                 }) else {
                     return;
                 };
-                let to = place(hwnd, saved, rows);
+                let to = place(hwnd, saved, height);
                 let above = if is_pinned { HWND_TOPMOST } else { HWND_NOTOPMOST };
                 let _ = SetWindowPos(hwnd, Some(above), to.left, to.top, to.right - to.left, to.bottom - to.top, SWP_FRAMECHANGED | SWP_NOACTIVATE);
                 let _ = ShowWindow(hwnd, SW_SHOWNORMAL);
@@ -442,8 +442,8 @@ fn apply(hwnd: HWND, then: Then) {
             Then::Fit => {
                 let mut at = RECT::default();
                 let _ = GetWindowRect(hwnd, &mut at);
-                let Some(rows) = with(|a| a.rows.len()) else { return };
-                let to = place(hwnd, Some((at.left, at.top)), rows);
+                let Some(height) = with(|a| view::height(&a.rows)) else { return };
+                let to = place(hwnd, Some((at.left, at.top)), height);
                 let _ = SetWindowPos(hwnd, None, to.left, to.top, to.right - to.left, to.bottom - to.top, SWP_NOZORDER | SWP_NOACTIVATE);
             }
             Then::Pin => {

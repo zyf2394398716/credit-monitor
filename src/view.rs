@@ -1,6 +1,6 @@
 //! 画面：版式、配色和绘制。所有尺寸都是 96 DPI 下的单位。
 use crate::clock;
-use crate::model::{self, Limit, Provider, Row, State};
+use crate::model::{self, Limit, Provider, Row, State, PROVIDERS};
 use crate::settings::{Look, Settings};
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -11,14 +11,23 @@ use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::Graphics::DirectWrite::*;
 use windows_numerics::Vector2;
 
-pub const WIDTH: f32 = 640.0;
+pub const WIDTH: f32 = 836.0;
 const PAD: f32 = 28.0;
-const TOP: f32 = 128.0;
-const ROW: f32 = 76.0;
 const FOOT: f32 = 50.0;
-const CELL: f32 = 196.0;
-const COLUMNS: [f32; 2] = [196.0, WIDTH - PAD - CELL];
-const TICKS: usize = 40;
+/// 三家各占一列
+const GAP: f32 = 36.0;
+const COLUMN: f32 = (WIDTH - PAD * 2.0 - GAP * 2.0) / 3.0;
+/// 列标题下面那条线
+const TOP: f32 = 136.0;
+/// 每列里再分左右两格：5 小时、每周
+const CELL: f32 = 110.0;
+const CELL_X: [f32; 2] = [0.0, COLUMN - CELL];
+const CELL_H: f32 = 80.0;
+const TITLE_H: f32 = 34.0;
+const GROUP_H: f32 = 20.0;
+const ACCOUNT_GAP: f32 = 16.0;
+/// 一根刻度代表 5%
+const TICKS: usize = 20;
 const STEP: f32 = CELL / TICKS as f32;
 
 /// 每行依次展开，单行 460 毫秒
@@ -86,8 +95,36 @@ pub struct Scene<'a> {
     pub dark: bool,
 }
 
-pub fn height(rows: usize) -> f32 {
-    TOP + rows as f32 * ROW + FOOT
+/// 一行记录（一个账号的一组额度）在画面里的位置
+struct Slot {
+    x: f32,
+    top: f32,
+    cells: f32,
+    /// 是否要写账号名；同一账号的第二组不再写
+    is_new: bool,
+}
+
+/// 每家一列，账号从上往下排
+fn arrange(rows: &[Row]) -> Vec<Slot> {
+    let mut ends = [TOP; PROVIDERS.len()];
+    rows.iter()
+        .enumerate()
+        .map(|(i, row)| {
+            let column = row.provider as usize;
+            let is_new = i == 0 || (rows[i - 1].provider, &rows[i - 1].title) != (row.provider, &row.title);
+            let is_first = ends[column] == TOP;
+            let top = ends[column] + if is_new && !is_first { ACCOUNT_GAP } else { 0.0 };
+            let cells = top + if is_new { TITLE_H } else { 10.0 } + if row.group.is_empty() { 0.0 } else { GROUP_H };
+            ends[column] = cells + CELL_H;
+            Slot { x: PAD + column as f32 * (COLUMN + GAP), top, cells, is_new }
+        })
+        .collect()
+}
+
+pub fn height(rows: &[Row]) -> f32 {
+    let lowest = arrange(rows).iter().map(|slot| slot.cells + CELL_H).fold(0.0, f32::max);
+    // 设置页也要放得下
+    (lowest + 14.0 + FOOT).max(430.0)
 }
 
 pub fn sweep_seconds(rows: usize) -> f32 {
@@ -118,16 +155,17 @@ pub fn actions(page: Page) -> Vec<(Action, Area)> {
     }
 }
 
-pub fn hit(page: Page, rows: usize, x: f32, y: f32) -> Option<Spot> {
+pub fn hit(page: Page, rows: &[Row], x: f32, y: f32) -> Option<Spot> {
     if let Some((action, _)) = actions(page).into_iter().find(|(_, area)| area.contains(x, y)) {
         return Some(Spot::Action(action));
     }
     if page == Page::Settings {
         return None;
     }
-    (0..rows)
+    let slots = arrange(rows);
+    (0..rows.len())
         .flat_map(|r| (0..2).map(move |c| (r, c)))
-        .find(|&(r, c)| Area::new(COLUMNS[c], TOP + r as f32 * ROW, CELL, ROW).contains(x, y))
+        .find(|&(r, c)| Area::new(slots[r].x + CELL_X[c], slots[r].cells, CELL, CELL_H).contains(x, y))
         .map(|(r, c)| Spot::Cell(r, c))
 }
 
@@ -148,7 +186,7 @@ struct Palette {
     muted: Color,
     line: Color,
     alert: Color,
-    /// GPT、Claude、Google
+    /// 依次是 Claude、OpenAI、Google
     hues: [Color; 3],
 }
 
@@ -159,7 +197,7 @@ const DARK: Palette = Palette {
     muted: rgb(0x8AA3A6),
     line: rgb(0x223941),
     alert: rgb(0xFF6464),
-    hues: [rgb(0x5FD3B0), rgb(0xEBA370), rgb(0x7FB0FF)],
+    hues: [rgb(0xEBA370), rgb(0x5FD3B0), rgb(0x7FB0FF)],
 };
 
 const LIGHT: Palette = Palette {
@@ -169,7 +207,7 @@ const LIGHT: Palette = Palette {
     muted: rgb(0x53696E),
     line: rgb(0xCFDBD9),
     alert: rgb(0xC42B2B),
-    hues: [rgb(0x0B8A6A), rgb(0xBC6227), rgb(0x2C69D1)],
+    hues: [rgb(0xBC6227), rgb(0x0B8A6A), rgb(0x2C69D1)],
 };
 
 /// 托盘图标用的颜色，0–255
@@ -295,16 +333,15 @@ impl Pen<'_> {
         }
     }
 
-    /// 名字太长时截短，免得压到右边的数字
-    fn fit(&self, text: &str, size: f32) -> Result<String> {
-        const ROOM: f32 = COLUMNS[0] - PAD - 14.0;
+    /// 太长时截短，免得压到旁边的内容
+    fn fit(&self, text: &str, size: f32, room: f32) -> Result<String> {
         let mut kept: Vec<char> = text.chars().collect();
         loop {
             let shown: String = kept.iter().collect::<String>() + if kept.len() < text.chars().count() { "…" } else { "" };
             let wide: Vec<u16> = shown.encode_utf16().collect();
             let mut metrics = DWRITE_TEXT_METRICS::default();
             unsafe { self.kit.write.CreateTextLayout(&wide, &self.kit.format(Font::Regular, size)?, 4096.0, 200.0)?.GetMetrics(&mut metrics)? };
-            if metrics.width <= ROOM || kept.pop().is_none() {
+            if metrics.width <= room || kept.pop().is_none() {
                 return Ok(shown);
             }
         }
@@ -323,7 +360,8 @@ impl Pen<'_> {
     }
 
     fn scene(&self, s: &Scene) -> Result<()> {
-        let height = height(s.rows.len());
+        let slots = arrange(s.rows);
+        let height = height(s.rows);
         unsafe {
             let stops = [D2D1_GRADIENT_STOP { position: 0.0, color: self.palette.top }, D2D1_GRADIENT_STOP { position: 1.0, color: self.palette.bottom }];
             let stops = self.target.CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)?;
@@ -332,7 +370,7 @@ impl Pen<'_> {
             self.target.FillRectangle(&Area::new(0.0, 0.0, WIDTH, height).rect(), &back);
         }
         match s.page {
-            Page::Limits => self.limits(s, height)?,
+            Page::Limits => self.limits(s, &slots, height)?,
             Page::Settings => self.options(s)?,
         }
         let first = if s.page == Page::Limits { (Action::Settings, "\u{E713}") } else { (Action::Back, "\u{E72B}") };
@@ -345,35 +383,45 @@ impl Pen<'_> {
             self.text(glyph, Font::Icon, 14.0, color, Align::Center, area.x + area.w / 2.0, area.y + 23.0)?;
         }
         if let Some((_, area)) = actions(s.page).into_iter().find(|(a, _)| s.focus == Some(*a)) {
-            self.outline(area, 8.0, 2.0, self.palette.hues[0]);
+            self.outline(area, 8.0, 2.0, self.palette.hues[1]);
         }
         Ok(())
     }
 
-    fn limits(&self, s: &Scene, height: f32) -> Result<()> {
+    fn limits(&self, s: &Scene, slots: &[Slot], height: f32) -> Result<()> {
         let p = self.palette;
         let (headline, below) = headline(s.rows, s.now);
         self.text(&headline, Font::Light, 26.0, p.text, Align::Left, PAD, 50.0)?;
         self.text(&below, Font::Regular, 13.0, p.muted, Align::Left, PAD, 74.0)?;
-        for (x, name) in COLUMNS.iter().zip(["5 小时", "每周"]) {
-            self.text(name, Font::Regular, 12.0, p.muted, Align::Left, *x, TOP - 10.0)?;
+        for (i, provider) in PROVIDERS.into_iter().enumerate() {
+            let x = PAD + i as f32 * (COLUMN + GAP);
+            self.text(provider.name(), Font::Regular, 19.0, p.text, Align::Left, x, TOP - 14.0)?;
+            self.text(provider.tool(), Font::Regular, 12.0, p.muted, Align::Right, x + COLUMN, TOP - 14.0)?;
+            self.fill(Area::new(x, TOP - 2.0, COLUMN, 2.0), 1.0, p.hues[i]);
         }
-        for (r, row) in s.rows.iter().enumerate() {
-            let y = TOP + r as f32 * ROW;
-            let is_new = r == 0 || (s.rows[r - 1].provider, &s.rows[r - 1].title) != (row.provider, &row.title);
-            if is_new {
-                self.fill(Area::new(PAD, y, WIDTH - PAD * 2.0, 1.0), 0.0, p.line);
-                self.text(&self.fit(&row.title, 16.0)?, Font::Regular, 16.0, p.text, Align::Left, PAD, y + 35.0)?;
+        for (r, (row, slot)) in s.rows.iter().zip(slots).enumerate() {
+            let (x, is_blank) = (slot.x, row.limits.iter().all(Option::is_none));
+            if slot.is_new {
+                if slot.top > TOP {
+                    self.fill(Area::new(x, slot.top - 1.0, COLUMN, 1.0), 0.0, p.line);
+                }
+                let base = slot.top + 26.0;
+                let detail = self.fit(&row.detail, 12.0, if row.title.is_empty() { COLUMN } else { 90.0 })?;
+                let side = if row.title.is_empty() { (Align::Left, x) } else { (Align::Right, x + COLUMN) };
+                let taken = self.text(&detail, Font::Regular, 12.0, p.muted, side.0, side.1, base)?;
+                self.text(&self.fit(&row.title, 15.0, COLUMN - taken - 12.0)?, Font::Regular, 15.0, p.text, Align::Left, x, base)?;
             }
-            self.text(&self.fit(&row.detail, 12.0)?, Font::Regular, 12.0, p.muted, Align::Left, PAD, y + if is_new { 54.0 } else { 35.0 })?;
-            if row.limits.iter().all(Option::is_none) {
-                self.text(row.hint, Font::Regular, 13.0, p.muted, Align::Left, COLUMNS[0], y + 35.0)?;
+            if is_blank {
+                self.text(row.hint, Font::Regular, 12.0, p.muted, Align::Left, x, slot.top + 26.0)?;
+            }
+            if !row.group.is_empty() {
+                self.text(&row.group, Font::Regular, 12.0, p.muted, Align::Left, x, slot.cells - 4.0)?;
             }
             let t = ((s.elapsed - r as f32 * STAGGER) / SWEEP).clamp(0.0, 1.0);
             let sweep = 1.0 - (1.0 - t).powi(4);
             for (c, limit) in row.limits.iter().enumerate() {
                 if let Some(limit) = limit {
-                    self.cell(limit, p.hues[row.provider as usize], COLUMNS[c], y, sweep, s.now)?;
+                    self.cell(limit, p.hues[row.provider as usize], (x, c), slot.cells, sweep, s.now)?;
                 }
             }
         }
@@ -382,30 +430,34 @@ impl Pen<'_> {
             _ => None,
         };
         let foot = match hovered {
-            Some((row, c, limit)) => explain(row, c, limit, s.now),
+            Some((row, c, limit)) => explain(row, s.rows, c, limit, s.now),
             None => "亮刻度是剩余额度，小三角是剩余时间。刻度比三角短，就是用快了。".into(),
         };
         self.text(&foot, Font::Regular, 12.0, p.muted, Align::Left, PAD, height - 20.0)?;
         Ok(())
     }
 
-    fn cell(&self, limit: &Limit, hue: Color, x: f32, y: f32, sweep: f32, now: i64) -> Result<()> {
+    fn cell(&self, limit: &Limit, hue: Color, (x, c): (f32, usize), y: f32, sweep: f32, now: i64) -> Result<()> {
         // 刻度对齐到物理像素，否则粗细会不匀
         let (mut scale, mut _scale_y) = (96.0, 96.0);
         unsafe { self.target.GetDpi(&mut scale, &mut _scale_y) };
         let scale = scale / 96.0;
         let snap = |v: f32| (v * scale).round() / scale;
-        let (x, step, thick) = (snap(x), (STEP * scale).floor() / scale, snap(2.0));
+        let (step, thick) = ((STEP * scale).floor() / scale, snap(2.0));
+        let width = step * (TICKS - 1) as f32 + thick;
+        // 左格贴列的左边，右格贴列的右边
+        let x = snap(if c == 0 { x } else { x + COLUMN - width });
         let p = self.palette;
         let is_low = limit.left <= 10.0;
         let is_sure = limit.state == State::Fresh;
-        let base = y + 35.0;
+        let base = y + 28.0;
         let ink = if is_low { p.alert } else if is_sure { p.text } else { p.muted };
-        let number = self.text(&format!("{}", limit.left.round()), Font::Light, 30.0, ink, Align::Left, x, base)?;
-        let percent = self.text("%", Font::Regular, 13.0, p.muted, Align::Left, x + number + 2.0, base)?;
+        let number = self.text(&format!("{}", limit.left.round()), Font::Light, 28.0, ink, Align::Left, x, base)?;
+        self.text("%", Font::Regular, 13.0, p.muted, Align::Left, x + number + 2.0, base)?;
+        self.text(PERIODS[c], Font::Regular, 12.0, p.muted, Align::Right, x + width, base)?;
         let tag = if is_low { Some(("告急", p.alert)) } else if limit.is_ahead() { Some(("偏快", hue)) } else { None };
         if let Some((word, color)) = tag {
-            self.text(word, Font::Regular, 12.0, color, Align::Left, x + number + percent + 12.0, base)?;
+            self.text(word, Font::Regular, 12.0, color, Align::Right, x + width, y + 74.0)?;
         }
         let note = match (limit.state, limit.resets_at) {
             (State::Reset, _) => "已恢复".into(),
@@ -413,9 +465,9 @@ impl Pen<'_> {
             _ if limit.left >= 100.0 => "没用过".into(),
             _ => String::new(),
         };
-        self.text(&note, Font::Regular, 12.0, p.muted, Align::Right, x + step * (TICKS - 1) as f32 + thick, base)?;
+        self.text(&note, Font::Regular, 12.0, p.muted, Align::Left, x, y + 74.0)?;
 
-        let floor = snap(y + 64.0);
+        let floor = snap(y + 57.0);
         let lit = limit.left as f32 / 100.0 * TICKS as f32 * sweep;
         let color = if is_low { p.alert } else { hue };
         for i in 0..TICKS {
@@ -456,7 +508,7 @@ impl Pen<'_> {
             self.text(about, Font::Regular, 12.0, ink, Align::Left, PAD, area.y + 51.0)?;
             match action {
                 Action::Hotkey if s.recording => {
-                    self.text("按下新的组合键，Esc 取消", Font::Regular, 13.0, p.hues[0], Align::Right, right, middle + 5.0)?;
+                    self.text("按下新的组合键，Esc 取消", Font::Regular, 13.0, p.hues[1], Align::Right, right, middle + 5.0)?;
                 }
                 Action::Hotkey => self.keys(&s.settings.hotkey.names(), right, middle)?,
                 Action::Look => {
@@ -492,7 +544,7 @@ impl Pen<'_> {
         let p = self.palette;
         let track = Area::new(right - 40.0, middle - 11.0, 40.0, 22.0);
         if on {
-            self.fill(track, 11.0, p.hues[0]);
+            self.fill(track, 11.0, p.hues[1]);
         } else {
             self.outline(track, 11.0, 1.5, p.muted);
         }
@@ -503,11 +555,11 @@ impl Pen<'_> {
 
 const PERIODS: [&str; 2] = ["5 小时", "每周"];
 
-pub fn name(row: &Row) -> String {
-    match row.provider {
-        Provider::Google => format!("{} {}", row.title, row.detail),
-        _ => row.title.clone(),
-    }
+/// 一句话里怎么称呼它；同一家只有一个账号时不用写账号名
+fn name(row: &Row, rows: &[Row]) -> String {
+    let is_shared = rows.iter().any(|r| r.provider == row.provider && r.title != row.title);
+    let account = if is_shared { row.title.as_str() } else { "" };
+    [row.provider.name(), account, &row.group].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" ")
 }
 
 /// 开头一句话：现在最该注意什么
@@ -516,7 +568,7 @@ pub fn headline(rows: &[Row], now: i64) -> (String, String) {
         return ("还没有额度记录".into(), "照常使用各个工具，用过一次就会出现在这里".into());
     };
     let limit = rows[r].limits[c].as_ref();
-    let which = format!("{} {}", name(&rows[r]), PERIODS[c]);
+    let which = format!("{} {}", name(&rows[r], rows), PERIODS[c]);
     if left > 30.0 {
         return ("额度都还充裕".into(), format!("最少的是 {which}，剩 {}%", left.round()));
     }
@@ -525,10 +577,10 @@ pub fn headline(rows: &[Row], now: i64) -> (String, String) {
     (format!("{which}剩 {}%", left.round()), format!("最紧的一项{reset}{pace}"))
 }
 
-fn explain(row: &Row, c: usize, limit: &Limit, now: i64) -> String {
+fn explain(row: &Row, rows: &[Row], c: usize, limit: &Limit, now: i64) -> String {
     let age = now - limit.observed_at;
     let seen = if age < 60 { "刚刚记录".to_string() } else { format!("{}前记录", clock::span(age)) };
-    let which = format!("{} {}", name(row), PERIODS[c]);
+    let which = format!("{} {}", name(row, rows), PERIODS[c]);
     match (limit.state, limit.resets_at) {
         (State::Reset, _) => format!("{which}：{seen}时剩 {}%，周期已过，推算为已恢复", limit.recorded_left.round()),
         (state, Some(t)) => {
@@ -547,7 +599,7 @@ mod tests {
 
     fn row(left: f64, state: State, resets_at: Option<i64>, time_left: Option<f64>) -> Row {
         let limit = Limit { left, recorded_left: 30.0, resets_at, observed_at: NOW - 7200, state, time_left };
-        Row { provider: Provider::Claude, title: "Claude".into(), detail: String::new(), limits: [None, Some(limit)], hint: "" }
+        Row { provider: Provider::Claude, title: "me".into(), detail: String::new(), group: String::new(), limits: [None, Some(limit)], hint: "" }
     }
 
     #[test]
@@ -558,16 +610,28 @@ mod tests {
         let tight = headline(&[calm.clone(), row(25.0, State::Fresh, Some(NOW + 9000), Some(0.5))], NOW);
         assert_eq!(tight.0, "Claude 每周剩 25%");
         assert!(tight.1.ends_with("恢复。照这个速度会提前用完"));
-        let explained = |r: &Row| explain(r, 1, r.limits[1].as_ref().unwrap(), NOW);
+        let explained = |r: &Row| explain(r, &[], 1, r.limits[1].as_ref().unwrap(), NOW);
         assert!(explained(&calm).ends_with("重置，2 小时前记录，之后可能在别处用过"));
         assert_eq!(explained(&row(100.0, State::Reset, None, None)), "Claude 每周：2 小时前记录时剩 30%，周期已过，推算为已恢复");
     }
 
     #[test]
-    fn hit_areas() {
-        assert_eq!(hit(Page::Limits, 5, WIDTH - 40.0, 30.0), Some(Spot::Action(Action::Hide)));
-        assert_eq!(hit(Page::Limits, 5, COLUMNS[1] + 5.0, TOP + ROW * 2.0 + 5.0), Some(Spot::Cell(2, 1)));
-        assert_eq!(hit(Page::Limits, 5, 5.0, 300.0), None);
-        assert_eq!(hit(Page::Settings, 5, 100.0, 120.0), Some(Spot::Action(Action::Hotkey)));
+    fn accounts_stack_under_their_provider() {
+        let base = row(50.0, State::Fresh, None, None);
+        let make = |provider, title: &str, group: &str| Row { provider, title: title.into(), group: group.into(), ..base.clone() };
+        let rows = [make(Provider::Claude, "a", ""), make(Provider::Claude, "b", ""), make(Provider::Gpt, "a", ""), make(Provider::Google, "g", "Gemini"), make(Provider::Google, "g", "Claude / GPT")];
+        let slots = arrange(&rows);
+        assert_eq!(slots.iter().map(|s| s.is_new).collect::<Vec<_>>(), [true, true, true, true, false]);
+        assert!(slots[0].x == slots[1].x && slots[1].top > slots[0].cells + CELL_H);
+        assert!(slots[2].top == TOP && slots[2].x > slots[0].x && slots[3].x > slots[2].x);
+        assert!(height(&rows) > slots[4].cells + CELL_H);
+        assert_eq!(name(&rows[1], &rows), "Claude b");
+        assert_eq!(name(&rows[2], &rows), "OpenAI");
+        assert_eq!(name(&rows[4], &rows), "Google Claude / GPT");
+
+        assert_eq!(hit(Page::Limits, &rows, WIDTH - 40.0, 30.0), Some(Spot::Action(Action::Hide)));
+        assert_eq!(hit(Page::Limits, &rows, slots[4].x + CELL_X[1] + 5.0, slots[4].cells + 5.0), Some(Spot::Cell(4, 1)));
+        assert_eq!(hit(Page::Limits, &rows, 5.0, 300.0), None);
+        assert_eq!(hit(Page::Settings, &rows, 100.0, 120.0), Some(Spot::Action(Action::Hotkey)));
     }
 }
