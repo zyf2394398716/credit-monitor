@@ -1,25 +1,115 @@
+<div align="center">
+
 # 额度
 
-常驻托盘的 AI 订阅额度看板。只在你正常使用各个工具时顺带记录，不碰 OAuth 凭证。
+**一眼看清 GPT、Claude 和 Antigravity 还剩多少额度**
 
-| 订阅 | 数据来源 |
+Rust 写的 Windows 原生小窗口，平时待在托盘里，按 `Ctrl+Alt+Q` 就出现。
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/board-dark.png">
+  <img src="docs/board-light.png" width="640" alt="额度看板：每个订阅一行，分别用刻度尺显示 5 小时和每周的剩余额度">
+</picture>
+
+<sub>图中是样例数据</sub>
+
+</div>
+
+## 怎么看
+
+| 看到的 | 意思 |
 |---|---|
-| GPT | Codex 会话日志（`~/.codex/sessions`） |
-| Claude | `claude-plugin/credit-recorder`，由 `~/.claude/settings.json` 的 `CLAUDE_CODE_PLUGIN_DIRS` 加载 |
-| Google | `~/.gemini/config/hooks.json` 的 Stop hook 运行 `credit-monitor.exe --hook`，再调用 `tools/agy.exe usage --json` |
+| 亮的刻度 | 剩余额度 |
+| 小三角 ▾ | 这个周期还剩多少时间 |
+| **刻度比三角短** | 用得比时间快；差得多时会标出“偏快” |
+| 红色和“告急” | 只剩 10% 以下 |
+| 变灰的数字 | 可能不是最新的，比如周期已过，或者很久没有新记录 |
 
-记录和设置都在 `data/`。记录不依赖看板是否打开。
+最上面那句话会直接说出现在最紧的一项。鼠标移到某一项上，底部会显示它是什么时候记录的。
 
-## 编译
+## 它怎么知道额度
 
-先从托盘退出看板，再运行：
+它不登录你的账号，也不读取任何凭证。你正常使用这些工具时，额度会顺带记到本机，看板只负责读。
+
+```mermaid
+flowchart LR
+    A["Codex 回复"] -->|自带的会话日志| D["本机记录"]
+    B["Claude Code 每轮结束"] -->|插件写入| D
+    C["Antigravity 对话结束"] -->|hook 调用官方 CLI| D
+    D --> E["额度看板"]
+```
+
+所以看板关着也照样记录。反过来，在别的设备或网页上用掉的额度，要等你下次在本机使用时才会更新。
+
+## 占用
+
+| 实测 | |
+|---|---|
+| 程序大小 | 0.7 MB |
+| 私有内存 | 约 12 MB |
+| 窗口打开时的物理内存 | 约 33 MB |
+| 收进托盘后的物理内存 | 约 2 MB |
+
+界面用系统自带的 Direct2D 绘制，没有浏览器内核。
+
+## 安装
+
+需要 Windows 11 和 [Rust](https://rustup.rs)。下面假设仓库放在 `E:\AI\credit-monitor`，放在别处就把路径一起换掉。只用其中一两家的话，跳过其他家的步骤就行。
+
+**1. 编译**
 
 ```powershell
 cargo build --release; Copy-Item target\release\credit-monitor.exe .
 ```
 
+双击 `credit-monitor.exe` 打开。GPT 不用另外设置，会直接读取 `~/.codex/sessions`。
+
+**2. 接入 Claude**
+
+先把 [`register.ts`](claude-plugin/credit-recorder/hooks/register.ts) 里的 `OUT` 改成你的路径，再在 `~/.claude/settings.json` 里加上：
+
+```json
+{
+  "env": {
+    "CLAUDE_CODE_PLUGIN_DIRS": "E:/AI/credit-monitor/claude-plugin/credit-recorder"
+  }
+}
+```
+
+**3. 接入 Antigravity**
+
+把官方 Antigravity CLI 放到 `tools/agy.exe`，再新建 `~/.gemini/config/hooks.json`：
+
+```json
+{
+  "credit-monitor": {
+    "Stop": [
+      {
+        "type": "command",
+        "command": "E:/AI/credit-monitor/credit-monitor.exe --hook",
+        "timeout": 30
+      }
+    ]
+  }
+}
+```
+
+最多支持两个谷歌账号，换账号对话一次就会出现。
+
+## 快捷键和设置
+
+- 默认 `Ctrl+Alt+Q` 呼出，再按一次收回托盘，可以在设置里点一下重新录制。
+- `Esc` 收起，拖动窗口会记住位置。
+- 设置里还有外观、窗口置顶和开机启动。
+
 ## 注意
 
-- `credit-monitor.exe`、`data`、`tools` 要放在一起；插件和 hook 里写的是绝对路径，移动文件夹后要一起改。
-- `data`、`tools` 和 exe 不在仓库里。换电脑时要重新编译，并把官方 Antigravity CLI 放到 `tools/agy.exe`。
+- `credit-monitor.exe`、`data` 和 `tools` 要放在一起。移动文件夹后，插件和 hook 里的路径也要改。
+- 记录都在 `data/` 里，可能包含账号邮箱，已经排除在仓库之外。
 - Antigravity 查询失败时，原因写在 `data/antigravity-error.txt`。
+- 重新编译前，先从托盘菜单退出看板。
+- 这是个人项目，与 OpenAI、Anthropic 和 Google 无关。
+
+## 构建者
+
+由 [@zyf2394398716](https://github.com/zyf2394398716) 和 [Claude](https://claude.com/claude-code) 一起设计和编写。
