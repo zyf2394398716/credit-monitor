@@ -2,6 +2,7 @@
 //!
 //! 很多 Win32 调用会当场再触发窗口消息，所以先在借用里改状态，
 //! 需要调用它们的事记成 `Then`，等借用释放后再做。
+use crate::model::PROVIDERS;
 use crate::settings::{self, Hotkey, Look, Settings};
 use crate::view::{self, Action, Kit, Page, Scene, Spot};
 use crate::{clock, codex, icon, model};
@@ -170,10 +171,20 @@ impl App {
         let _ = unsafe { DwmSetWindowAttribute(self.hwnd, DWMWA_BORDER_COLOR, (&raw const color).cast(), 4) };
     }
 
-    /// 重读本地记录。返回行数是否变了。
+    fn height(&self) -> f32 {
+        view::height(&self.rows, self.settings.showing())
+    }
+
+    /// 换了内容，刻度重新展开一次
+    fn replay(&mut self) {
+        self.opened = Instant::now();
+        unsafe { SetTimer(Some(self.hwnd), TIMER_FRAME, USER_TIMER_MINIMUM, None) };
+    }
+
+    /// 重读本地记录。返回窗口高度是否要变。
     fn reload(&mut self) -> bool {
         let rows = model::load(&self.data, &mut self.codex, clock::now());
-        let is_resized = view::height(&rows) != view::height(&self.rows);
+        let is_resized = view::height(&rows, self.settings.showing()) != self.height();
         self.rows = rows;
         self.update_tray();
         is_resized
@@ -266,6 +277,20 @@ impl App {
                 self.focus = None;
             }
             Action::Hide => return Then::Hide,
+            Action::View => {
+                self.settings.split = !self.settings.split;
+                self.settings.save(&self.data);
+                self.replay();
+                self.redraw();
+                return Then::Fit;
+            }
+            Action::Tab(provider) => {
+                if provider != self.settings.provider {
+                    self.settings.provider = provider;
+                    self.settings.save(&self.data);
+                    self.replay();
+                }
+            }
             Action::Hotkey => {
                 self.recording = !self.recording;
                 self.notice = None;
@@ -309,8 +334,14 @@ impl App {
         match key {
             VK_ESCAPE if self.page == Page::Settings => return self.act(Action::Back),
             VK_ESCAPE => return Then::Hide,
+            VK_LEFT | VK_RIGHT if self.page == Page::Limits && self.settings.split => {
+                let step = if key == VK_LEFT { PROVIDERS.len() - 1 } else { 1 };
+                let next = PROVIDERS[(self.settings.provider as usize + step) % PROVIDERS.len()];
+                self.focus = None;
+                return self.act(Action::Tab(next));
+            }
             VK_TAB => {
-                let all = view::actions(self.page);
+                let all = view::actions(self.page, self.settings.showing());
                 let at = all.iter().position(|(a, _)| Some(*a) == self.focus);
                 let is_back = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
                 let next = match (at, is_back) {
@@ -335,7 +366,7 @@ impl App {
     fn spot(&self, at: LPARAM) -> Option<Spot> {
         let scale = self.scale();
         let (x, y) = (at.0 as i16 as f32 / scale, (at.0 >> 16) as i16 as f32 / scale);
-        view::hit(self.page, &self.rows, x, y)
+        view::hit(self.page, &self.rows, self.settings.showing(), x, y)
     }
 
     fn elapsed(&self) -> f32 {
@@ -414,7 +445,7 @@ fn apply(hwnd: HWND, then: Then) {
                         a.autostart = settings::autostart();
                         a.opened = Instant::now();
                     }
-                    (a.settings.position, view::height(&a.rows), a.settings.pinned)
+                    (a.settings.position, a.height(), a.settings.pinned)
                 }) else {
                     return;
                 };
@@ -440,10 +471,9 @@ fn apply(hwnd: HWND, then: Then) {
                 trim();
             }
             Then::Fit => {
-                let mut at = RECT::default();
-                let _ = GetWindowRect(hwnd, &mut at);
-                let Some(height) = with(|a| view::height(&a.rows)) else { return };
-                let to = place(hwnd, Some((at.left, at.top)), height);
+                // 从原来放的地方重新算，变高时挪开的位置变矮后能还原
+                let Some((saved, height)) = with(|a| (a.settings.position, a.height())) else { return };
+                let to = place(hwnd, saved, height);
                 let _ = SetWindowPos(hwnd, None, to.left, to.top, to.right - to.left, to.bottom - to.top, SWP_NOZORDER | SWP_NOACTIVATE);
             }
             Then::Pin => {

@@ -74,8 +74,9 @@ impl Limit {
     }
 }
 
-/// 看板上的一列，顺序就是从左到右的顺序
-#[derive(Clone, Copy, PartialEq, Debug)]
+/// 顺序就是看板上的先后
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Debug)]
+#[serde(rename_all = "lowercase")]
 pub enum Provider {
     Claude,
     Gpt,

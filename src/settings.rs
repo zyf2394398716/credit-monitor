@@ -1,3 +1,4 @@
+use crate::model::Provider;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 use windows::core::{w, HSTRING, PCWSTR};
@@ -24,17 +25,25 @@ pub enum Look {
 pub struct Settings {
     pub hotkey: Hotkey,
     pub look: Look,
+    /// 分家查看，一次只看一家；否则是总览
+    pub split: bool,
+    /// 分家查看时选中的那一家
+    pub provider: Provider,
     pub pinned: bool,
     pub position: Option<(i32, i32)>,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { hotkey: Hotkey { mods: MOD_CONTROL.0 | MOD_ALT.0, key: b'Q' as u32 }, look: Look::Auto, pinned: false, position: None }
+        Settings { hotkey: Hotkey { mods: MOD_CONTROL.0 | MOD_ALT.0, key: b'Q' as u32 }, look: Look::Auto, split: false, provider: Provider::Claude, pinned: false, position: None }
     }
 }
 
 impl Settings {
+    pub fn showing(&self) -> Option<Provider> {
+        self.split.then_some(self.provider)
+    }
+
     pub fn load(data: &Path) -> Settings {
         std::fs::read_to_string(data.join("settings.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
     }
@@ -118,6 +127,6 @@ mod tests {
         assert!(!Hotkey { mods: MOD_SHIFT.0, key: b'Q' as u32 }.is_usable());
         assert!(Hotkey { mods: 0, key: VK_F8.0 as u32 }.is_usable());
         let old: Settings = serde_json::from_str(r#"{"pinned":true}"#).unwrap();
-        assert!(old.pinned && old.hotkey == q);
+        assert!(old.pinned && old.hotkey == q && old.showing().is_none());
     }
 }

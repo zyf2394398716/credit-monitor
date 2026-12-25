@@ -8,7 +8,7 @@ Rust 写的 Windows 原生小窗口，平时待在托盘里，按 `Ctrl+Alt+Q` �
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/board-dark.png">
-  <img src="docs/board-light.png" width="760" alt="额度看板：Claude、OpenAI、Google 各占一列，下面挂着各自的账号，用刻度尺显示 5 小时和每周的剩余额度">
+  <img src="docs/board-light.png" width="640" alt="额度看板的总览：每个账号一行，分别用刻度尺显示 5 小时和每周的剩余额度">
 </picture>
 
 <sub>图中是样例数据</sub>
@@ -17,11 +17,21 @@ Rust 写的 Windows 原生小窗口，平时待在托盘里，按 `Ctrl+Alt+Q` �
 
 ## 怎么看
 
-Claude、OpenAI、Google 各占一列，账号挂在各自那一列下面。每个账号左边是 5 小时额度，右边是每周额度。
+每个账号一行，左边是 5 小时额度，右边是每周额度。看板有两种视图，点右上角的按钮切换，下次打开还是上次选的那种：
+
+- **总览**：所有账号排在一起，适合账号不多的时候。
+- **分家查看**：一次只看一家，点上面的标签或按 `←` `→` 换到另一家。标签右边写着那一家最少还剩多少，不切过去也能看到。
+
+<div align="center">
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/split-dark.png">
+  <img src="docs/split-light.png" width="640" alt="分家查看：上面是 Claude、OpenAI、Google 三个标签，下面只列出 Google 的两个账号">
+</picture>
+</div>
 
 | 看到的 | 意思 |
 |---|---|
-| 亮的刻度 | 剩余额度，一根代表 5% |
+| 亮的刻度 | 剩余额度，一根代表 2.5% |
 | 小三角 ▾ | 这个周期还剩多少时间 |
 | **刻度比三角短** | 用得比时间快；差得多时会标出“偏快” |
 | 红色和“告急” | 只剩 10% 以下 |
@@ -98,9 +108,9 @@ cargo build --release; Copy-Item target\release\credit-monitor.exe .
 
 ## 多个账号
 
-三家都支持多个账号。切换账号后照常用一次，它就会出现在那一列下面，各记各的。
+三家都支持多个账号。切换账号后照常用一次，它就会多出一行，各记各的。
 
-- **改名和排序**：编辑 `data/names.json`。`name` 是显示的名字，条目的先后就是同一列里的上下顺序。GPT 账号默认用套餐名，比如 Team。
+- **改名和排序**：编辑 `data/names.json`。`name` 是显示的名字，条目的先后就是同一家里的显示顺序。GPT 账号默认用套餐名，比如 Team。
 - **怎么分辨**：GPT 用会话日志里的账号编号，Claude 和 Antigravity 用当前登录的邮箱。这些只存在本机。
 - **一个已知的限制**：GPT 的日志只写了会话是哪个账号创建的。换账号后请新建会话；接着聊旧会话的话，额度会记到原来的账号上。
 - 超过 30 天没用的账号会自动隐藏，再用一次就回来。

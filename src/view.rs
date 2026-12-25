@@ -11,23 +11,20 @@ use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::Graphics::DirectWrite::*;
 use windows_numerics::Vector2;
 
-pub const WIDTH: f32 = 836.0;
+pub const WIDTH: f32 = 640.0;
 const PAD: f32 = 28.0;
 const FOOT: f32 = 50.0;
-/// 三家各占一列
-const GAP: f32 = 36.0;
-const COLUMN: f32 = (WIDTH - PAD * 2.0 - GAP * 2.0) / 3.0;
-/// 列标题下面那条线
-const TOP: f32 = 136.0;
-/// 每列里再分左右两格：5 小时、每周
-const CELL: f32 = 110.0;
-const CELL_X: [f32; 2] = [0.0, COLUMN - CELL];
-const CELL_H: f32 = 80.0;
-const TITLE_H: f32 = 34.0;
-const GROUP_H: f32 = 20.0;
-const ACCOUNT_GAP: f32 = 16.0;
-/// 一根刻度代表 5%
-const TICKS: usize = 20;
+/// 第一行账号的上沿
+const TOP: f32 = 128.0;
+/// 分家时，标签占掉的高度
+const TABS_H: f32 = 48.0;
+const TAB_GAP: f32 = 20.0;
+const TAB: f32 = (WIDTH - PAD * 2.0 - TAB_GAP * 2.0) / 3.0;
+const ROW: f32 = 76.0;
+const CELL: f32 = 196.0;
+/// 5 小时、每周
+const COLUMNS: [f32; 2] = [196.0, WIDTH - PAD - CELL];
+const TICKS: usize = 40;
 const STEP: f32 = CELL / TICKS as f32;
 
 /// 每行依次展开，单行 460 毫秒
@@ -39,6 +36,9 @@ pub enum Action {
     Settings,
     Back,
     Hide,
+    /// 在总览和分家之间切换
+    View,
+    Tab(Provider),
     Hotkey,
     Look,
     Pin,
@@ -95,43 +95,60 @@ pub struct Scene<'a> {
     pub dark: bool,
 }
 
+/// 只看某一家，还是全都看
+pub type Showing = Option<Provider>;
+
 /// 一行记录（一个账号的一组额度）在画面里的位置
 struct Slot {
-    x: f32,
-    top: f32,
-    cells: f32,
-    /// 是否要写账号名；同一账号的第二组不再写
+    row: usize,
+    y: f32,
+    /// 是否要写名字；同一账号的第二组不再写
     is_new: bool,
 }
 
-/// 每家一列，账号从上往下排
-fn arrange(rows: &[Row]) -> Vec<Slot> {
-    let mut ends = [TOP; PROVIDERS.len()];
-    rows.iter()
+fn arrange(rows: &[Row], showing: Showing) -> Vec<Slot> {
+    let top = top(showing);
+    (0..rows.len())
+        .filter(|&r| showing.is_none_or(|p| p == rows[r].provider))
         .enumerate()
         .map(|(i, row)| {
-            let column = row.provider as usize;
-            let is_new = i == 0 || (rows[i - 1].provider, &rows[i - 1].title) != (row.provider, &row.title);
-            let is_first = ends[column] == TOP;
-            let top = ends[column] + if is_new && !is_first { ACCOUNT_GAP } else { 0.0 };
-            let cells = top + if is_new { TITLE_H } else { 10.0 } + if row.group.is_empty() { 0.0 } else { GROUP_H };
-            ends[column] = cells + CELL_H;
-            Slot { x: PAD + column as f32 * (COLUMN + GAP), top, cells, is_new }
+            let is_new = row == 0 || (rows[row - 1].provider, &rows[row - 1].title) != (rows[row].provider, &rows[row].title);
+            Slot { row, y: top + i as f32 * ROW, is_new }
         })
         .collect()
 }
 
-pub fn height(rows: &[Row]) -> f32 {
-    let lowest = arrange(rows).iter().map(|slot| slot.cells + CELL_H).fold(0.0, f32::max);
+fn top(showing: Showing) -> f32 {
+    TOP + if showing.is_some() { TABS_H } else { 0.0 }
+}
+
+/// 某一家的那几行，它们总是挨着的
+fn of(rows: &[Row], provider: Provider) -> &[Row] {
+    let start = rows.iter().position(|r| r.provider == provider).unwrap_or(0);
+    let count = rows.iter().filter(|r| r.provider == provider).count();
+    &rows[start..start + count]
+}
+
+pub fn height(rows: &[Row], showing: Showing) -> f32 {
+    // 分家时按最多的那家算，换标签时窗口才不会忽高忽低
+    let count = match showing {
+        Some(_) => PROVIDERS.iter().map(|p| of(rows, *p).len()).max().unwrap_or(0),
+        None => rows.len(),
+    };
     // 设置页也要放得下
-    (lowest + 14.0 + FOOT).max(430.0)
+    (top(showing) + count as f32 * ROW + FOOT).max(430.0)
 }
 
 pub fn sweep_seconds(rows: usize) -> f32 {
     SWEEP + STAGGER * rows as f32
 }
 
-const BUTTONS: [Area; 2] = [Area::new(WIDTH - 88.0, 20.0, 34.0, 34.0), Area::new(WIDTH - 50.0, 20.0, 34.0, 34.0)];
+/// 切换视图、设置（或返回）、收起
+const BUTTONS: [Area; 3] = [Area::new(WIDTH - 126.0, 20.0, 34.0, 34.0), Area::new(WIDTH - 88.0, 20.0, 34.0, 34.0), Area::new(WIDTH - 50.0, 20.0, 34.0, 34.0)];
+
+fn tab_area(provider: Provider) -> Area {
+    Area::new(PAD + provider as usize as f32 * (TAB + TAB_GAP), 92.0, TAB, 40.0)
+}
 
 const OPTIONS: [(Action, &str, &str); 4] = [
     (Action::Hotkey, "呼出和收起", "在任何程序里按下就出现，再按一次收回托盘"),
@@ -144,29 +161,33 @@ fn option_area(i: usize) -> Area {
     Area::new(PAD - 12.0, 96.0 + i as f32 * 78.0, WIDTH - PAD * 2.0 + 24.0, 70.0)
 }
 
-pub fn actions(page: Page) -> Vec<(Action, Area)> {
+pub fn actions(page: Page, showing: Showing) -> Vec<(Action, Area)> {
     match page {
-        Page::Limits => vec![(Action::Settings, BUTTONS[0]), (Action::Hide, BUTTONS[1])],
+        Page::Limits => {
+            let mut out: Vec<_> = PROVIDERS.iter().filter(|_| showing.is_some()).map(|p| (Action::Tab(*p), tab_area(*p))).collect();
+            out.extend([(Action::View, BUTTONS[0]), (Action::Settings, BUTTONS[1]), (Action::Hide, BUTTONS[2])]);
+            out
+        }
         Page::Settings => {
             let mut out: Vec<_> = OPTIONS.iter().enumerate().map(|(i, o)| (o.0, option_area(i))).collect();
-            out.extend([(Action::Back, BUTTONS[0]), (Action::Hide, BUTTONS[1])]);
+            out.extend([(Action::Back, BUTTONS[1]), (Action::Hide, BUTTONS[2])]);
             out
         }
     }
 }
 
-pub fn hit(page: Page, rows: &[Row], x: f32, y: f32) -> Option<Spot> {
-    if let Some((action, _)) = actions(page).into_iter().find(|(_, area)| area.contains(x, y)) {
+pub fn hit(page: Page, rows: &[Row], showing: Showing, x: f32, y: f32) -> Option<Spot> {
+    if let Some((action, _)) = actions(page, showing).into_iter().find(|(_, area)| area.contains(x, y)) {
         return Some(Spot::Action(action));
     }
     if page == Page::Settings {
         return None;
     }
-    let slots = arrange(rows);
-    (0..rows.len())
-        .flat_map(|r| (0..2).map(move |c| (r, c)))
-        .find(|&(r, c)| Area::new(slots[r].x + CELL_X[c], slots[r].cells, CELL, CELL_H).contains(x, y))
-        .map(|(r, c)| Spot::Cell(r, c))
+    arrange(rows, showing)
+        .iter()
+        .flat_map(|slot| [(slot, 0), (slot, 1)])
+        .find(|&(slot, c)| Area::new(COLUMNS[c], slot.y, CELL, ROW).contains(x, y))
+        .map(|(slot, c)| Spot::Cell(slot.row, c))
 }
 
 type Color = D2D1_COLOR_F;
@@ -334,13 +355,13 @@ impl Pen<'_> {
     }
 
     /// 太长时截短，免得压到旁边的内容
-    fn fit(&self, text: &str, size: f32, room: f32) -> Result<String> {
+    fn fit(&self, text: &str, font: Font, size: f32, room: f32) -> Result<String> {
         let mut kept: Vec<char> = text.chars().collect();
         loop {
             let shown: String = kept.iter().collect::<String>() + if kept.len() < text.chars().count() { "…" } else { "" };
             let wide: Vec<u16> = shown.encode_utf16().collect();
             let mut metrics = DWRITE_TEXT_METRICS::default();
-            unsafe { self.kit.write.CreateTextLayout(&wide, &self.kit.format(Font::Regular, size)?, 4096.0, 200.0)?.GetMetrics(&mut metrics)? };
+            unsafe { self.kit.write.CreateTextLayout(&wide, &self.kit.format(font, size)?, 4096.0, 200.0)?.GetMetrics(&mut metrics)? };
             if metrics.width <= room || kept.pop().is_none() {
                 return Ok(shown);
             }
@@ -360,8 +381,8 @@ impl Pen<'_> {
     }
 
     fn scene(&self, s: &Scene) -> Result<()> {
-        let slots = arrange(s.rows);
-        let height = height(s.rows);
+        let showing = s.settings.showing();
+        let height = height(s.rows, showing);
         unsafe {
             let stops = [D2D1_GRADIENT_STOP { position: 0.0, color: self.palette.top }, D2D1_GRADIENT_STOP { position: 1.0, color: self.palette.bottom }];
             let stops = self.target.CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)?;
@@ -370,11 +391,19 @@ impl Pen<'_> {
             self.target.FillRectangle(&Area::new(0.0, 0.0, WIDTH, height).rect(), &back);
         }
         match s.page {
-            Page::Limits => self.limits(s, &slots, height)?,
+            Page::Limits => self.limits(s, showing, height)?,
             Page::Settings => self.options(s)?,
         }
-        let first = if s.page == Page::Limits { (Action::Settings, "\u{E713}") } else { (Action::Back, "\u{E72B}") };
-        for ((action, glyph), area) in [first, (Action::Hide, "\u{E921}")].into_iter().zip(BUTTONS) {
+        for (action, area) in actions(s.page, showing) {
+            let glyph = match action {
+                // 画的是点了以后会变成的样子
+                Action::View if showing.is_some() => "\u{E8FD}",
+                Action::View => "\u{E8A9}",
+                Action::Settings => "\u{E713}",
+                Action::Back => "\u{E72B}",
+                Action::Hide => "\u{E921}",
+                _ => continue,
+            };
             let hot = s.hover == Some(Spot::Action(action));
             if hot {
                 self.fill(area, 8.0, fade(self.palette.text, 0.08));
@@ -382,82 +411,107 @@ impl Pen<'_> {
             let color = if hot { self.palette.text } else { self.palette.muted };
             self.text(glyph, Font::Icon, 14.0, color, Align::Center, area.x + area.w / 2.0, area.y + 23.0)?;
         }
-        if let Some((_, area)) = actions(s.page).into_iter().find(|(a, _)| s.focus == Some(*a)) {
+        if let Some((_, area)) = actions(s.page, showing).into_iter().find(|(a, _)| s.focus == Some(*a)) {
             self.outline(area, 8.0, 2.0, self.palette.hues[1]);
         }
         Ok(())
     }
 
-    fn limits(&self, s: &Scene, slots: &[Slot], height: f32) -> Result<()> {
+    fn limits(&self, s: &Scene, showing: Showing, height: f32) -> Result<()> {
         let p = self.palette;
         let (headline, below) = headline(s.rows, s.now);
-        self.text(&headline, Font::Light, 26.0, p.text, Align::Left, PAD, 50.0)?;
+        self.text(&self.fit(&headline, Font::Light, 26.0, BUTTONS[0].x - PAD - 12.0)?, Font::Light, 26.0, p.text, Align::Left, PAD, 50.0)?;
         self.text(&below, Font::Regular, 13.0, p.muted, Align::Left, PAD, 74.0)?;
-        for (i, provider) in PROVIDERS.into_iter().enumerate() {
-            let x = PAD + i as f32 * (COLUMN + GAP);
-            self.text(provider.name(), Font::Regular, 19.0, p.text, Align::Left, x, TOP - 14.0)?;
-            self.text(provider.tool(), Font::Regular, 12.0, p.muted, Align::Right, x + COLUMN, TOP - 14.0)?;
-            self.fill(Area::new(x, TOP - 2.0, COLUMN, 2.0), 1.0, p.hues[i]);
+        if let Some(chosen) = showing {
+            for provider in PROVIDERS {
+                self.tab(s, provider, provider == chosen)?;
+            }
         }
-        for (r, (row, slot)) in s.rows.iter().zip(slots).enumerate() {
-            let (x, is_blank) = (slot.x, row.limits.iter().all(Option::is_none));
+        for (x, name) in COLUMNS.iter().zip(PERIODS) {
+            self.text(name, Font::Regular, 12.0, p.muted, Align::Left, *x, top(showing) - 10.0)?;
+        }
+        for (i, slot) in arrange(s.rows, showing).iter().enumerate() {
+            let (row, y) = (&s.rows[slot.row], slot.y);
             if slot.is_new {
-                if slot.top > TOP {
-                    self.fill(Area::new(x, slot.top - 1.0, COLUMN, 1.0), 0.0, p.line);
-                }
-                let base = slot.top + 26.0;
-                let detail = self.fit(&row.detail, 12.0, if row.title.is_empty() { COLUMN } else { 90.0 })?;
-                let side = if row.title.is_empty() { (Align::Left, x) } else { (Align::Right, x + COLUMN) };
-                let taken = self.text(&detail, Font::Regular, 12.0, p.muted, side.0, side.1, base)?;
-                self.text(&self.fit(&row.title, 15.0, COLUMN - taken - 12.0)?, Font::Regular, 15.0, p.text, Align::Left, x, base)?;
+                self.fill(Area::new(PAD, y, WIDTH - PAD * 2.0, 1.0), 0.0, p.line);
             }
-            if is_blank {
-                self.text(row.hint, Font::Regular, 12.0, p.muted, Align::Left, x, slot.top + 26.0)?;
+            self.label(row, showing.is_some(), slot.is_new, y)?;
+            if row.limits.iter().all(Option::is_none) {
+                self.text(row.hint, Font::Regular, 13.0, p.muted, Align::Left, COLUMNS[0], y + 35.0)?;
             }
-            if !row.group.is_empty() {
-                self.text(&row.group, Font::Regular, 12.0, p.muted, Align::Left, x, slot.cells - 4.0)?;
-            }
-            let t = ((s.elapsed - r as f32 * STAGGER) / SWEEP).clamp(0.0, 1.0);
+            let t = ((s.elapsed - i as f32 * STAGGER) / SWEEP).clamp(0.0, 1.0);
             let sweep = 1.0 - (1.0 - t).powi(4);
             for (c, limit) in row.limits.iter().enumerate() {
                 if let Some(limit) = limit {
-                    self.cell(limit, p.hues[row.provider as usize], (x, c), slot.cells, sweep, s.now)?;
+                    self.cell(limit, p.hues[row.provider as usize], COLUMNS[c], y, sweep, s.now)?;
                 }
             }
         }
-        let hovered = match s.hover {
-            Some(Spot::Cell(r, c)) => s.rows.get(r).and_then(|row| Some((row, c, row.limits[c].as_ref()?))),
+        let foot = match s.hover {
+            Some(Spot::Cell(r, c)) => s.rows.get(r).and_then(|row| Some(explain(row, s.rows, c, row.limits[c].as_ref()?, s.now))),
+            Some(Spot::Action(Action::View)) => Some(if showing.is_some() { "换成总览，所有账号排在一起" } else { "换成分家查看，一次只看一家" }.into()),
+            Some(Spot::Action(Action::Tab(provider))) => Some(about(of(s.rows, provider), provider)),
             _ => None,
         };
-        let foot = match hovered {
-            Some((row, c, limit)) => explain(row, s.rows, c, limit, s.now),
-            None => "亮刻度是剩余额度，小三角是剩余时间。刻度比三角短，就是用快了。".into(),
-        };
+        let foot = foot.unwrap_or_else(|| "亮刻度是剩余额度，小三角是剩余时间。刻度比三角短，就是用快了。".into());
         self.text(&foot, Font::Regular, 12.0, p.muted, Align::Left, PAD, height - 20.0)?;
         Ok(())
     }
 
-    fn cell(&self, limit: &Limit, hue: Color, (x, c): (f32, usize), y: f32, sweep: f32, now: i64) -> Result<()> {
+    /// 标签右边写着这一家最少还剩多少，不切过去也能看到
+    fn tab(&self, s: &Scene, provider: Provider, is_chosen: bool) -> Result<()> {
+        let p = self.palette;
+        let area = tab_area(provider);
+        let is_hot = s.hover == Some(Spot::Action(Action::Tab(provider)));
+        let ink = if is_chosen || is_hot { p.text } else { p.muted };
+        self.text(provider.name(), Font::Regular, 17.0, ink, Align::Left, area.x, area.y + 26.0)?;
+        if let Some((_, _, left)) = model::tightest(of(s.rows, provider)) {
+            let ink = if left <= 10.0 { p.alert } else { p.muted };
+            self.text(&format!("剩 {}%", left.round()), Font::Regular, 12.0, ink, Align::Right, area.x + area.w, area.y + 26.0)?;
+        }
+        let (thick, color) = if is_chosen { (2.0, p.hues[provider as usize]) } else { (1.0, p.line) };
+        self.fill(Area::new(area.x, area.y + area.h - thick, area.w, thick), 0.0, color);
+        Ok(())
+    }
+
+    /// 总览里先写哪一家，再写账号；分家后标签已经写了哪一家，直接写账号
+    fn label(&self, row: &Row, is_split: bool, is_new: bool, y: f32) -> Result<()> {
+        let p = self.palette;
+        let room = COLUMNS[0] - PAD - 14.0;
+        if !is_new {
+            self.text(&row.group, Font::Regular, 12.0, p.muted, Align::Left, PAD, y + 35.0)?;
+            return Ok(());
+        }
+        let (first, second) = match (is_split, row.title.is_empty()) {
+            (_, true) => (if is_split { "还没有记录" } else { row.provider.name() }, &row.detail),
+            (true, false) => (row.title.as_str(), &row.detail),
+            (false, false) => (row.provider.name(), &row.title),
+        };
+        self.text(&self.fit(first, Font::Regular, 16.0, room)?, Font::Regular, 16.0, p.text, Align::Left, PAD, y + 35.0)?;
+        // 先写模型组再写账号的话，账号长了也不会把组名挤掉
+        let group = if second.is_empty() || row.group.is_empty() { row.group.clone() } else { format!("{}，", row.group) };
+        let taken = self.text(&group, Font::Regular, 12.0, p.muted, Align::Left, PAD, y + 54.0)?;
+        self.text(&self.fit(second, Font::Regular, 12.0, room - taken)?, Font::Regular, 12.0, p.muted, Align::Left, PAD + taken, y + 54.0)?;
+        Ok(())
+    }
+
+    fn cell(&self, limit: &Limit, hue: Color, x: f32, y: f32, sweep: f32, now: i64) -> Result<()> {
         // 刻度对齐到物理像素，否则粗细会不匀
         let (mut scale, mut _scale_y) = (96.0, 96.0);
         unsafe { self.target.GetDpi(&mut scale, &mut _scale_y) };
         let scale = scale / 96.0;
         let snap = |v: f32| (v * scale).round() / scale;
-        let (step, thick) = ((STEP * scale).floor() / scale, snap(2.0));
-        let width = step * (TICKS - 1) as f32 + thick;
-        // 左格贴列的左边，右格贴列的右边
-        let x = snap(if c == 0 { x } else { x + COLUMN - width });
+        let (x, step, thick) = (snap(x), (STEP * scale).floor() / scale, snap(2.0));
         let p = self.palette;
         let is_low = limit.left <= 10.0;
         let is_sure = limit.state == State::Fresh;
-        let base = y + 28.0;
+        let base = y + 35.0;
         let ink = if is_low { p.alert } else if is_sure { p.text } else { p.muted };
-        let number = self.text(&format!("{}", limit.left.round()), Font::Light, 28.0, ink, Align::Left, x, base)?;
-        self.text("%", Font::Regular, 13.0, p.muted, Align::Left, x + number + 2.0, base)?;
-        self.text(PERIODS[c], Font::Regular, 12.0, p.muted, Align::Right, x + width, base)?;
+        let number = self.text(&format!("{}", limit.left.round()), Font::Light, 30.0, ink, Align::Left, x, base)?;
+        let percent = self.text("%", Font::Regular, 13.0, p.muted, Align::Left, x + number + 2.0, base)?;
         let tag = if is_low { Some(("告急", p.alert)) } else if limit.is_ahead() { Some(("偏快", hue)) } else { None };
         if let Some((word, color)) = tag {
-            self.text(word, Font::Regular, 12.0, color, Align::Right, x + width, y + 74.0)?;
+            self.text(word, Font::Regular, 12.0, color, Align::Left, x + number + percent + 12.0, base)?;
         }
         let note = match (limit.state, limit.resets_at) {
             (State::Reset, _) => "已恢复".into(),
@@ -465,9 +519,9 @@ impl Pen<'_> {
             _ if limit.left >= 100.0 => "没用过".into(),
             _ => String::new(),
         };
-        self.text(&note, Font::Regular, 12.0, p.muted, Align::Left, x, y + 74.0)?;
+        self.text(&note, Font::Regular, 12.0, p.muted, Align::Right, x + step * (TICKS - 1) as f32 + thick, base)?;
 
-        let floor = snap(y + 57.0);
+        let floor = snap(y + 64.0);
         let lit = limit.left as f32 / 100.0 * TICKS as f32 * sweep;
         let color = if is_low { p.alert } else { hue };
         for i in 0..TICKS {
@@ -577,6 +631,15 @@ pub fn headline(rows: &[Row], now: i64) -> (String, String) {
     (format!("{which}剩 {}%", left.round()), format!("最紧的一项{reset}{pace}"))
 }
 
+/// 鼠标停在标签上时说的话
+fn about(rows: &[Row], provider: Provider) -> String {
+    let Some((r, c, left)) = model::tightest(rows) else {
+        return format!("{}：还没有额度记录", provider.name());
+    };
+    let count = rows.iter().enumerate().filter(|(i, row)| !row.title.is_empty() && (*i == 0 || rows[i - 1].title != row.title)).count();
+    format!("{} 个账号，最少的是 {} {}，剩 {}%。额度记自 {}", count, name(&rows[r], rows), PERIODS[c], left.round(), provider.tool())
+}
+
 fn explain(row: &Row, rows: &[Row], c: usize, limit: &Limit, now: i64) -> String {
     let age = now - limit.observed_at;
     let seen = if age < 60 { "刚刚记录".to_string() } else { format!("{}前记录", clock::span(age)) };
@@ -616,22 +679,35 @@ mod tests {
     }
 
     #[test]
-    fn accounts_stack_under_their_provider() {
+    fn one_list_or_one_provider() {
         let base = row(50.0, State::Fresh, None, None);
         let make = |provider, title: &str, group: &str| Row { provider, title: title.into(), group: group.into(), ..base.clone() };
         let rows = [make(Provider::Claude, "a", ""), make(Provider::Claude, "b", ""), make(Provider::Gpt, "a", ""), make(Provider::Google, "g", "Gemini"), make(Provider::Google, "g", "Claude / GPT")];
-        let slots = arrange(&rows);
-        assert_eq!(slots.iter().map(|s| s.is_new).collect::<Vec<_>>(), [true, true, true, true, false]);
-        assert!(slots[0].x == slots[1].x && slots[1].top > slots[0].cells + CELL_H);
-        assert!(slots[2].top == TOP && slots[2].x > slots[0].x && slots[3].x > slots[2].x);
-        assert!(height(&rows) > slots[4].cells + CELL_H);
+        let google = Some(Provider::Google);
+        assert_eq!(arrange(&rows, None).iter().map(|s| s.is_new).collect::<Vec<_>>(), [true, true, true, true, false]);
+        let slots = arrange(&rows, google);
+        assert_eq!(slots.iter().map(|s| (s.row, s.is_new)).collect::<Vec<_>>(), [(3, true), (4, false)]);
+        assert_eq!(slots[0].y, TOP + TABS_H);
+        assert_eq!(height(&rows, None), TOP + ROW * 5.0 + FOOT);
+        // 换标签时高度不变
+        let many: Vec<Row> = (0..7).map(|i| make(Provider::Claude, &i.to_string(), "")).chain(rows[2..].to_vec()).collect();
+        assert_eq!(height(&many, google), height(&many, Some(Provider::Claude)));
+        assert_eq!(height(&many, google), TOP + TABS_H + ROW * 7.0 + FOOT);
+
         assert_eq!(name(&rows[1], &rows), "Claude b");
         assert_eq!(name(&rows[2], &rows), "OpenAI");
         assert_eq!(name(&rows[4], &rows), "Google Claude / GPT");
+        assert_eq!(about(of(&rows, Provider::Google), Provider::Google), "1 个账号，最少的是 Google Gemini 每周，剩 50%。额度记自 Antigravity");
+        assert_eq!(about(of(&rows[..2], Provider::Google), Provider::Google), "Google：还没有额度记录");
 
-        assert_eq!(hit(Page::Limits, &rows, WIDTH - 40.0, 30.0), Some(Spot::Action(Action::Hide)));
-        assert_eq!(hit(Page::Limits, &rows, slots[4].x + CELL_X[1] + 5.0, slots[4].cells + 5.0), Some(Spot::Cell(4, 1)));
-        assert_eq!(hit(Page::Limits, &rows, 5.0, 300.0), None);
-        assert_eq!(hit(Page::Settings, &rows, 100.0, 120.0), Some(Spot::Action(Action::Hotkey)));
+        let action = |a| Some(Spot::Action(a));
+        assert_eq!(hit(Page::Limits, &rows, None, WIDTH - 40.0, 30.0), action(Action::Hide));
+        assert_eq!(hit(Page::Limits, &rows, None, WIDTH - 110.0, 30.0), action(Action::View));
+        assert_eq!(hit(Page::Limits, &rows, None, WIDTH - PAD - 5.0, 110.0), None);
+        assert_eq!(hit(Page::Limits, &rows, google, WIDTH - PAD - 5.0, 110.0), action(Action::Tab(Provider::Google)));
+        assert_eq!(hit(Page::Limits, &rows, None, COLUMNS[1] + 5.0, TOP + ROW * 2.0 + 5.0), Some(Spot::Cell(2, 1)));
+        assert_eq!(hit(Page::Limits, &rows, google, COLUMNS[1] + 5.0, slots[1].y + 5.0), Some(Spot::Cell(4, 1)));
+        assert_eq!(hit(Page::Settings, &rows, google, 100.0, 120.0), action(Action::Hotkey));
+        assert_eq!(hit(Page::Settings, &rows, google, WIDTH - 110.0, 30.0), None);
     }
 }
