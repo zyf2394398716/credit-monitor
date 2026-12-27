@@ -4,6 +4,7 @@ use crate::model::{self, Limit, Provider, Row, State, PROVIDERS};
 use crate::settings::{Look, Settings};
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::f32::consts::TAU;
 use windows::core::{w, Result, PCWSTR};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct2D::Common::*;
@@ -39,7 +40,9 @@ pub enum Action {
     /// 在总览和分家之间切换
     View,
     Tab(Provider),
+    Refresh,
     Hotkey,
+    Interval,
     Look,
     Pin,
     Autostart,
@@ -87,6 +90,14 @@ pub struct Scene<'a> {
     pub autostart: bool,
     pub recording: bool,
     pub notice: Option<&'a str>,
+    /// 正在读取的几家
+    pub reading: &'a [Provider],
+    /// 读取图标转了多少秒；不播动画时是 0
+    pub spin: f32,
+    /// 上次读取是多少秒前
+    pub read_ago: Option<i64>,
+    /// 上次读取时出的问题
+    pub trouble: Option<&'a str>,
     pub hover: Option<Spot>,
     pub focus: Option<Action>,
     pub now: i64,
@@ -136,7 +147,7 @@ pub fn height(rows: &[Row], showing: Showing) -> f32 {
         None => rows.len(),
     };
     // 设置页也要放得下
-    (top(showing) + count as f32 * ROW + FOOT).max(430.0)
+    (top(showing) + count as f32 * ROW + FOOT).max(448.0)
 }
 
 pub fn sweep_seconds(rows: usize) -> f32 {
@@ -146,26 +157,32 @@ pub fn sweep_seconds(rows: usize) -> f32 {
 /// 切换视图、设置（或返回）、收起
 const BUTTONS: [Area; 3] = [Area::new(WIDTH - 126.0, 20.0, 34.0, 34.0), Area::new(WIDTH - 88.0, 20.0, 34.0, 34.0), Area::new(WIDTH - 50.0, 20.0, 34.0, 34.0)];
 
+/// 刷新按钮在右下角，和收起按钮对齐
+fn refresh_area(height: f32) -> Area {
+    Area::new(WIDTH - 50.0, height - 41.0, 34.0, 34.0)
+}
+
 fn tab_area(provider: Provider) -> Area {
     Area::new(PAD + provider as usize as f32 * (TAB + TAB_GAP), 92.0, TAB, 40.0)
 }
 
-const OPTIONS: [(Action, &str, &str); 4] = [
+const OPTIONS: [(Action, &str, &str); 5] = [
     (Action::Hotkey, "呼出和收起", "在任何程序里按下就出现，再按一次收回托盘"),
+    (Action::Interval, "呼出时读取额度", "离上次读取超过这个时间，才会再读一次"),
     (Action::Look, "外观", "跟随系统，或者固定一种"),
     (Action::Pin, "窗口置顶", "让看板一直浮在其他窗口上面"),
     (Action::Autostart, "开机启动", "登录 Windows 后安静地待在托盘里"),
 ];
 
 fn option_area(i: usize) -> Area {
-    Area::new(PAD - 12.0, 96.0 + i as f32 * 78.0, WIDTH - PAD * 2.0 + 24.0, 70.0)
+    Area::new(PAD - 12.0, 90.0 + i as f32 * 69.0, WIDTH - PAD * 2.0 + 24.0, 66.0)
 }
 
-pub fn actions(page: Page, showing: Showing) -> Vec<(Action, Area)> {
+pub fn actions(page: Page, showing: Showing, height: f32) -> Vec<(Action, Area)> {
     match page {
         Page::Limits => {
             let mut out: Vec<_> = PROVIDERS.iter().filter(|_| showing.is_some()).map(|p| (Action::Tab(*p), tab_area(*p))).collect();
-            out.extend([(Action::View, BUTTONS[0]), (Action::Settings, BUTTONS[1]), (Action::Hide, BUTTONS[2])]);
+            out.extend([(Action::View, BUTTONS[0]), (Action::Settings, BUTTONS[1]), (Action::Hide, BUTTONS[2]), (Action::Refresh, refresh_area(height))]);
             out
         }
         Page::Settings => {
@@ -177,7 +194,7 @@ pub fn actions(page: Page, showing: Showing) -> Vec<(Action, Area)> {
 }
 
 pub fn hit(page: Page, rows: &[Row], showing: Showing, x: f32, y: f32) -> Option<Spot> {
-    if let Some((action, _)) = actions(page, showing).into_iter().find(|(_, area)| area.contains(x, y)) {
+    if let Some((action, _)) = actions(page, showing, height(rows, showing)).into_iter().find(|(_, area)| area.contains(x, y)) {
         return Some(Spot::Action(action));
     }
     if page == Page::Settings {
@@ -354,6 +371,13 @@ impl Pen<'_> {
         }
     }
 
+    /// 之后画的东西都绕着这一点转过去
+    fn turn(&self, angle: f32, x: f32, y: f32) {
+        let (sin, cos) = angle.sin_cos();
+        let turned = windows_numerics::Matrix3x2 { M11: cos, M12: sin, M21: -sin, M22: cos, M31: x - x * cos + y * sin, M32: y - x * sin - y * cos };
+        unsafe { self.target.SetTransform(&turned) };
+    }
+
     /// 太长时截短，免得压到旁边的内容
     fn fit(&self, text: &str, font: Font, size: f32, room: f32) -> Result<String> {
         let mut kept: Vec<char> = text.chars().collect();
@@ -394,7 +418,7 @@ impl Pen<'_> {
             Page::Limits => self.limits(s, showing, height)?,
             Page::Settings => self.options(s)?,
         }
-        for (action, area) in actions(s.page, showing) {
+        for (action, area) in actions(s.page, showing, height) {
             let glyph = match action {
                 // 画的是点了以后会变成的样子
                 Action::View if showing.is_some() => "\u{E8FD}",
@@ -402,6 +426,7 @@ impl Pen<'_> {
                 Action::Settings => "\u{E713}",
                 Action::Back => "\u{E72B}",
                 Action::Hide => "\u{E921}",
+                Action::Refresh => "\u{E72C}",
                 _ => continue,
             };
             let hot = s.hover == Some(Spot::Action(action));
@@ -409,9 +434,17 @@ impl Pen<'_> {
                 self.fill(area, 8.0, fade(self.palette.text, 0.08));
             }
             let color = if hot { self.palette.text } else { self.palette.muted };
-            self.text(glyph, Font::Icon, 14.0, color, Align::Center, area.x + area.w / 2.0, area.y + 23.0)?;
+            let is_turning = action == Action::Refresh && !s.reading.is_empty();
+            if is_turning {
+                self.turn(s.spin * TAU / 1.4, area.x + area.w / 2.0, area.y + area.h / 2.0);
+            }
+            let drawn = self.text(glyph, Font::Icon, 14.0, color, Align::Center, area.x + area.w / 2.0, area.y + 23.0);
+            if is_turning {
+                unsafe { self.target.SetTransform(&windows_numerics::Matrix3x2::identity()) };
+            }
+            drawn?;
         }
-        if let Some((_, area)) = actions(s.page, showing).into_iter().find(|(a, _)| s.focus == Some(*a)) {
+        if let Some((_, area)) = actions(s.page, showing, height).into_iter().find(|(a, _)| s.focus == Some(*a)) {
             self.outline(area, 8.0, 2.0, self.palette.hues[1]);
         }
         Ok(())
@@ -420,7 +453,13 @@ impl Pen<'_> {
     fn limits(&self, s: &Scene, showing: Showing, height: f32) -> Result<()> {
         let p = self.palette;
         let (headline, below) = headline(s.rows, s.now);
-        self.text(&self.fit(&headline, Font::Light, 26.0, BUTTONS[0].x - PAD - 12.0)?, Font::Light, 26.0, p.text, Align::Left, PAD, 50.0)?;
+        // 百分比在句尾，名字长时先缩小字号，不行再截短
+        let room = BUTTONS[0].x - PAD - 12.0;
+        let mut size = 26.0;
+        while size > 18.0 && self.fit(&headline, Font::Light, size, room)? != headline {
+            size -= 1.0;
+        }
+        self.text(&self.fit(&headline, Font::Light, size, room)?, Font::Light, size, p.text, Align::Left, PAD, 50.0)?;
         self.text(&below, Font::Regular, 13.0, p.muted, Align::Left, PAD, 74.0)?;
         if let Some(chosen) = showing {
             for provider in PROVIDERS {
@@ -451,10 +490,20 @@ impl Pen<'_> {
             Some(Spot::Cell(r, c)) => s.rows.get(r).and_then(|row| Some(explain(row, s.rows, c, row.limits[c].as_ref()?, s.now))),
             Some(Spot::Action(Action::View)) => Some(if showing.is_some() { "换成总览，所有账号排在一起" } else { "换成分家查看，一次只看一家" }.into()),
             Some(Spot::Action(Action::Tab(provider))) => Some(about(of(s.rows, provider), provider)),
+            Some(Spot::Action(Action::Refresh)) if s.trouble.is_none() => s.read_ago.map(|ago| match ago {
+                0..60 => "刚刚读取过，点一下再读一次".into(),
+                _ => format!("{}前读取过，点一下再读一次", clock::span(ago)),
+            }).or(Some("现在读取一次额度".into())),
             _ => None,
         };
+        let foot = match s.hover {
+            Some(Spot::Cell(..)) => foot,
+            _ if !s.reading.is_empty() => Some(format!("正在读取 {}", s.reading.iter().map(|p| p.name()).collect::<Vec<_>>().join("、"))),
+            _ => foot.or(s.trouble.map(Into::into)),
+        };
         let foot = foot.unwrap_or_else(|| "亮刻度是剩余额度，小三角是剩余时间。刻度比三角短，就是用快了。".into());
-        self.text(&foot, Font::Regular, 12.0, p.muted, Align::Left, PAD, height - 20.0)?;
+        let room = refresh_area(height).x - PAD - 10.0;
+        self.text(&self.fit(&foot, Font::Regular, 12.0, room)?, Font::Regular, 12.0, p.muted, Align::Left, PAD, height - 20.0)?;
         Ok(())
     }
 
@@ -572,6 +621,14 @@ impl Pen<'_> {
                         Look::Dark => "深色",
                     };
                     self.text(name, Font::Regular, 14.0, p.text, Align::Right, right, middle + 5.0)?;
+                }
+                Action::Interval => {
+                    let value = match s.settings.refresh_minutes {
+                        0 => "不读取".into(),
+                        60 => "间隔 1 小时".into(),
+                        minutes => format!("间隔 {minutes} 分钟"),
+                    };
+                    self.text(&value, Font::Regular, 14.0, p.text, Align::Right, right, middle + 5.0)?;
                 }
                 Action::Pin => self.switch(s.settings.pinned, right, middle),
                 _ => self.switch(s.autostart, right, middle),
@@ -709,5 +766,10 @@ mod tests {
         assert_eq!(hit(Page::Limits, &rows, google, COLUMNS[1] + 5.0, slots[1].y + 5.0), Some(Spot::Cell(4, 1)));
         assert_eq!(hit(Page::Settings, &rows, google, 100.0, 120.0), action(Action::Hotkey));
         assert_eq!(hit(Page::Settings, &rows, google, WIDTH - 110.0, 30.0), None);
+        for showing in [None, google] {
+            assert_eq!(hit(Page::Limits, &rows, showing, WIDTH - 30.0, height(&rows, showing) - 24.0), action(Action::Refresh));
+        }
+        let last = option_area(OPTIONS.len() - 1);
+        assert!(last.y + last.h < height(&[], None));
     }
 }

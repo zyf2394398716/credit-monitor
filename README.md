@@ -41,7 +41,9 @@ Rust 写的 Windows 原生小窗口，平时待在托盘里，按 `Ctrl+Alt+Q` �
 
 ## 它怎么知道额度
 
-它不登录你的账号，也不读取任何凭证。你正常使用这些工具时，额度会顺带记到本机，看板只负责读。
+它不登录你的账号，也不读取任何凭证。额度有两个来源：
+
+**平时顺带记录。** 你正常使用这些工具时，额度会顺带记到本机，看板关着也照样记录。
 
 ```mermaid
 flowchart LR
@@ -51,13 +53,21 @@ flowchart LR
     D --> E["额度看板"]
 ```
 
-所以看板关着也照样记录。反过来，在别的设备或网页上用掉的额度，要等你下次在本机使用时才会更新。
+**呼出时主动读取。** 打开看板时，如果离上次读取超过 5 分钟，它会让各家的官方程序查一次最新额度。用了重置卡，或者在别的设备上用过，这样就能看到。想马上读，点右下角的刷新按钮，或者按 `F5`。
+
+| | 谁去查 | 大约多久 | 条件 |
+|---|---|---|---|
+| OpenAI | Codex 自带的 `codex app-server` | 2 秒 | 装了 Codex |
+| Google | 官方 Antigravity CLI | 7 秒 | 已放好 `tools/agy.exe` |
+| Claude | 桌面版里的插件 | 几秒 | 桌面版里有打开着的 Code 会话 |
+
+主动读取只能更新各家当前登录的那个账号，其他账号显示的还是上次的记录。读取不发起对话。
 
 ## 占用
 
 | 实测 | |
 |---|---|
-| 程序大小 | 0.7 MB |
+| 程序大小 | 0.8 MB |
 | 私有内存 | 约 12 MB |
 | 窗口打开时的物理内存 | 约 33 MB |
 | 收进托盘后的物理内存 | 约 2 MB |
@@ -74,7 +84,7 @@ flowchart LR
 cargo build --release; Copy-Item target\release\credit-monitor.exe .
 ```
 
-双击 `credit-monitor.exe` 打开。GPT 不用另外设置，会直接读取 `~/.codex/sessions`。
+双击 `credit-monitor.exe` 打开。GPT 不用另外设置，会直接读取 `~/.codex/sessions`，并使用已安装的 Codex。
 
 **2. 接入 Claude**
 
@@ -90,7 +100,7 @@ cargo build --release; Copy-Item target\release\credit-monitor.exe .
 
 **3. 接入 Antigravity**
 
-把官方 Antigravity CLI 放到 `tools/agy.exe`。它只在每次对话结束后运行几秒，查完额度就退出，不会常驻。再新建 `~/.gemini/config/hooks.json`：
+把官方 Antigravity CLI 放到 `tools/agy.exe`。它只在对话结束后和看板读取额度时运行几秒，查完就退出，不会常驻。再新建 `~/.gemini/config/hooks.json`：
 
 ```json
 {
@@ -118,7 +128,8 @@ cargo build --release; Copy-Item target\release\credit-monitor.exe .
 ## 快捷键和设置
 
 - 默认 `Ctrl+Alt+Q` 呼出，再按一次收回托盘，可以在设置里点一下重新录制。
-- `Esc` 收起，拖动窗口会记住位置。
+- `Esc` 收起，`F5` 读取额度，拖动窗口会记住位置。
+- 呼出时读取的最小间隔可以选 5 分钟、15 分钟、1 小时，或者不读取。
 - 设置里还有外观、窗口置顶和开机启动。
 
 ## 注意

@@ -168,6 +168,12 @@ fn relevant(mut all: Vec<Snapshot>, now: i64) -> Vec<Snapshot> {
 fn place_in(names: &mut Vec<Name>, provider: Provider, account: &str, plan: Option<&str>) -> usize {
     let id = format!("{}:{account}", provider.key());
     let at = names.iter().position(|n| n.id == id);
+    // GPT 账号可能先被主动读到，那时还没有用户编号；有了以后沿用原来的名字
+    let bare = id.split('/').next().and_then(|bare| names.iter().position(|n| n.id == bare));
+    let at = at.or(bare);
+    if let Some(at) = at {
+        names[at].id = id.clone();
+    }
     // 0.3 版自动起的“GPT 2”“Claude”和列名重复，换成新的默认名
     let is_old = |name: &str| ["GPT", "Claude"].iter().any(|old| name.strip_prefix(old).is_some_and(|n| n.trim_start().chars().all(|c| c.is_ascii_digit())));
     if let Some(at) = at.filter(|&at| !is_old(&names[at].name)) {
@@ -237,7 +243,7 @@ pub fn load(data: &Path, codex: &mut codex::Reader, now: i64) -> Vec<Row> {
     let mut out = Vec::new();
     for provider in PROVIDERS {
         let records = match provider {
-            Provider::Gpt => codex.latest().into_iter().map(Ok).collect(),
+            Provider::Gpt => codex::merge(codex.latest(), read_all(data, provider).into_iter().flatten().collect()).into_iter().map(Ok).collect(),
             _ => read_all(data, provider),
         };
         let broken: Vec<String> = records.iter().filter_map(|r| r.as_ref().err().cloned()).collect();

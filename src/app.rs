@@ -2,12 +2,13 @@
 //!
 //! 很多 Win32 调用会当场再触发窗口消息，所以先在借用里改状态，
 //! 需要调用它们的事记成 `Then`，等借用释放后再做。
-use crate::model::PROVIDERS;
+use crate::model::{Provider, PROVIDERS};
 use crate::settings::{self, Hotkey, Look, Settings};
 use crate::view::{self, Action, Kit, Page, Scene, Spot};
-use crate::{clock, codex, icon, model};
+use crate::{clock, codex, icon, model, refresh};
 use std::cell::RefCell;
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use windows::core::{w, Result, BOOL, HSTRING, PCWSTR};
 use windows::Win32::Foundation::*;
@@ -26,6 +27,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 const CLASS: PCWSTR = w!("CreditMonitorWindow");
 const WM_TRAY: u32 = WM_APP + 1;
 const WM_SUMMON: u32 = WM_APP + 2;
+const WM_REFRESHED: u32 = WM_APP + 3;
 const HOTKEY: i32 = 1;
 const TIMER_DATA: usize = 1;
 const TIMER_FRAME: usize = 2;
@@ -33,8 +35,12 @@ const MENU_OPEN: usize = 1;
 const MENU_SETTINGS: usize = 2;
 const MENU_QUIT: usize = 3;
 
+/// 读取线程放结果的地方
+type Inbox = Arc<Mutex<Vec<(Provider, std::result::Result<(), String>)>>>;
+
 struct App {
     hwnd: HWND,
+    root: PathBuf,
     data: PathBuf,
     codex: codex::Reader,
     kit: Kit,
@@ -52,6 +58,11 @@ struct App {
     blurred: Option<Instant>,
     tray: Option<HICON>,
     restarted: u32,
+    inbox: Inbox,
+    /// 还没读完的几家
+    reading: Vec<Provider>,
+    read_at: Option<Instant>,
+    trouble: Option<String>,
 }
 
 /// 释放借用后再做的事
@@ -104,6 +115,7 @@ pub fn run(root: PathBuf, visible: bool) -> Result<()> {
         let codex_home = std::env::var_os("CODEX_HOME").map(PathBuf::from).or_else(|| std::env::home_dir().map(|h| h.join(".codex")));
         let mut app = App {
             hwnd,
+            root,
             codex: codex::Reader::new(codex_home.unwrap_or_default()),
             kit: Kit::new()?,
             target: None,
@@ -120,6 +132,10 @@ pub fn run(root: PathBuf, visible: bool) -> Result<()> {
             blurred: None,
             tray: None,
             restarted: RegisterWindowMessageW(w!("TaskbarCreated")),
+            inbox: Inbox::default(),
+            reading: Vec::new(),
+            read_at: None,
+            trouble: None,
         };
         app.reload();
         let taken = !app.bind();
@@ -188,6 +204,37 @@ impl App {
         self.rows = rows;
         self.update_tray();
         is_resized
+    }
+
+    /// 主动读一次额度。呼出窗口时隔得够久才读，点按钮时马上读。
+    fn refresh(&mut self, is_asked: bool) {
+        let gap = Duration::from_secs(self.settings.refresh_minutes as u64 * 60);
+        let is_due = !gap.is_zero() && self.read_at.is_none_or(|t| t.elapsed() >= gap);
+        if !self.reading.is_empty() || !(is_asked || is_due) {
+            return;
+        }
+        let (inbox, hwnd) = (self.inbox.clone(), self.hwnd.0 as isize);
+        self.reading = refresh::start(&self.root, move |provider, result| {
+            if let Ok(mut inbox) = inbox.lock() {
+                inbox.push((provider, result));
+            }
+            let _ = unsafe { PostMessageW(Some(HWND(hwnd as _)), WM_REFRESHED, WPARAM(0), LPARAM(0)) };
+        });
+        self.read_at = Some(Instant::now());
+        self.trouble = self.reading.is_empty().then(|| "还没有接入任何一家，读不到额度".into());
+        unsafe { SetTimer(Some(self.hwnd), TIMER_FRAME, USER_TIMER_MINIMUM, None) };
+        self.redraw();
+    }
+
+    fn receive(&mut self) {
+        let results = self.inbox.lock().map(|mut inbox| std::mem::take(&mut *inbox)).unwrap_or_default();
+        for (provider, result) in results {
+            self.reading.retain(|p| *p != provider);
+            if let Err(message) = result {
+                let line = format!("{} 没读到：{message}", provider.name());
+                self.trouble = Some(self.trouble.take().map_or(line.clone(), |before| format!("{before}；{line}")));
+            }
+        }
     }
 
     fn update_tray(&mut self) {
@@ -284,6 +331,16 @@ impl App {
                 self.redraw();
                 return Then::Fit;
             }
+            Action::Refresh => self.refresh(true),
+            Action::Interval => {
+                self.settings.refresh_minutes = match self.settings.refresh_minutes {
+                    0 => 5,
+                    1..15 => 15,
+                    15..60 => 60,
+                    _ => 0,
+                };
+                self.settings.save(&self.data);
+            }
             Action::Tab(provider) => {
                 if provider != self.settings.provider {
                     self.settings.provider = provider;
@@ -334,6 +391,7 @@ impl App {
         match key {
             VK_ESCAPE if self.page == Page::Settings => return self.act(Action::Back),
             VK_ESCAPE => return Then::Hide,
+            VK_F5 if self.page == Page::Limits => return self.act(Action::Refresh),
             VK_LEFT | VK_RIGHT if self.page == Page::Limits && self.settings.split => {
                 let step = if key == VK_LEFT { PROVIDERS.len() - 1 } else { 1 };
                 let next = PROVIDERS[(self.settings.provider as usize + step) % PROVIDERS.len()];
@@ -341,7 +399,7 @@ impl App {
                 return self.act(Action::Tab(next));
             }
             VK_TAB => {
-                let all = view::actions(self.page, self.settings.showing());
+                let all = view::actions(self.page, self.settings.showing(), self.height());
                 let at = all.iter().position(|(a, _)| Some(*a) == self.focus);
                 let is_back = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
                 let next = match (at, is_back) {
@@ -383,7 +441,7 @@ impl App {
             self.target = Some(self.kit.target(self.hwnd, size, self.scale() * 96.0)?);
         }
         let elapsed = self.elapsed();
-        if elapsed > view::sweep_seconds(self.rows.len()) {
+        if elapsed > view::sweep_seconds(self.rows.len()) && (self.reading.is_empty() || elapsed == f32::MAX) {
             let _ = unsafe { KillTimer(Some(self.hwnd), TIMER_FRAME) };
         }
         let scene = Scene {
@@ -393,6 +451,10 @@ impl App {
             autostart: self.autostart,
             recording: self.recording,
             notice: self.notice.as_deref(),
+            reading: &self.reading,
+            spin: self.read_at.filter(|_| elapsed < f32::MAX).map_or(0.0, |t| t.elapsed().as_secs_f32()),
+            read_ago: self.read_at.map(|t| t.elapsed().as_secs() as i64),
+            trouble: self.trouble.as_deref(),
             hover: self.hover,
             focus: self.focus,
             now: clock::now(),
@@ -444,6 +506,7 @@ fn apply(hwnd: HWND, then: Then) {
                         a.reload();
                         a.autostart = settings::autostart();
                         a.opened = Instant::now();
+                        a.refresh(false);
                     }
                     (a.settings.position, a.height(), a.settings.pinned)
                 }) else {
@@ -467,6 +530,7 @@ fn apply(hwnd: HWND, then: Then) {
                     a.page = Page::Limits;
                     a.hover = None;
                     a.focus = None;
+                    a.trouble = None;
                 });
                 trim();
             }
@@ -536,9 +600,11 @@ extern "system" fn wndproc(hwnd: HWND, message: u32, wp: WPARAM, lp: LPARAM) -> 
                 let _ = ValidateRect(Some(hwnd), None);
                 return done;
             }
-            WM_TIMER => {
+            WM_TIMER | WM_REFRESHED => {
+                let is_news = message == WM_REFRESHED || wp.0 == TIMER_DATA;
                 let is_resized = with(|a| {
-                    let is_resized = wp.0 == TIMER_DATA && a.reload();
+                    a.receive();
+                    let is_resized = is_news && a.reload();
                     a.redraw();
                     is_resized
                 });
@@ -546,7 +612,7 @@ extern "system" fn wndproc(hwnd: HWND, message: u32, wp: WPARAM, lp: LPARAM) -> 
                 if is_resized == Some(true) && is_shown {
                     apply(hwnd, Then::Fit);
                 }
-                if wp.0 == TIMER_DATA && !is_shown {
+                if is_news && !is_shown {
                     trim();
                 }
                 return done;

@@ -6,6 +6,7 @@ mod clock;
 mod codex;
 mod icon;
 mod model;
+mod refresh;
 mod settings;
 mod view;
 

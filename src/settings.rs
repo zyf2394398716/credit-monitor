@@ -30,12 +30,14 @@ pub struct Settings {
     /// 分家查看时选中的那一家
     pub provider: Provider,
     pub pinned: bool,
+    /// 呼出时，离上次读取超过这么多分钟就主动读一次；0 是不读
+    pub refresh_minutes: u32,
     pub position: Option<(i32, i32)>,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { hotkey: Hotkey { mods: MOD_CONTROL.0 | MOD_ALT.0, key: b'Q' as u32 }, look: Look::Auto, split: false, provider: Provider::Claude, pinned: false, position: None }
+        Settings { hotkey: Hotkey { mods: MOD_CONTROL.0 | MOD_ALT.0, key: b'Q' as u32 }, look: Look::Auto, split: false, provider: Provider::Claude, pinned: false, refresh_minutes: 5, position: None }
     }
 }
 

@@ -1,17 +1,24 @@
-//! 从 Codex 会话日志里读出最近一次随回复返回的额度。只读文件，不联网。
+//! Codex 的额度：平时从会话日志里读最近一次随回复返回的数字，
+//! 要最新的就让官方的 `codex app-server` 查一次。
 use crate::clock;
 use crate::model::{Snapshot, Window};
 use std::collections::HashMap;
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
+use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::process::{Command, Stdio};
+use std::sync::mpsc;
+use std::time::{Duration, Instant, SystemTime};
+use windows::Win32::System::Threading::CREATE_NO_WINDOW;
 
 const CHUNK: u64 = 256 * 1024;
 /// 日志开头那行带着整段系统提示词，有几万字节
 const MAX_FIRST_LINE: u64 = 4 * 1024 * 1024;
 const MAX_FILES: usize = 500;
 const MAX_FILES_PER_ACCOUNT: usize = 10;
+const QUERY_TIMEOUT: Duration = Duration::from_secs(20);
+const EXIT_TIMEOUT: Duration = Duration::from_secs(3);
 
 type Stamp = (SystemTime, u64);
 
@@ -160,9 +167,143 @@ impl Reader {
     }
 }
 
+/// 桌面版自带的官方程序，更新后会换文件夹，取最新的；没有就用 PATH 里的。
+pub fn program() -> Option<PathBuf> {
+    let bin = PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("OpenAI/Codex/bin");
+    let bundled = fs::read_dir(bin).into_iter().flatten().flatten().map(|dir| dir.path().join("codex.exe"));
+    let newest = bundled.filter_map(|exe| Some((fs::metadata(&exe).ok()?.modified().ok()?, exe))).max();
+    let in_path = || std::env::split_paths(&std::env::var_os("PATH")?).map(|dir| dir.join("codex.exe")).find(|exe| exe.exists());
+    newest.map(|(_, exe)| exe).or_else(in_path)
+}
+
+/// 问一次当前登录账号的额度，记到 `gpt-账号编号.json`。不发起对话，不消耗额度。
+pub fn query(data: &Path) -> Result<(), String> {
+    let mut child = Command::new(program().ok_or("没有找到 Codex")?)
+        .arg("app-server")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW.0)
+        .spawn()
+        .map_err(|e| format!("启动不了 Codex：{e}"))?;
+    let (input, output) = (child.stdin.take(), child.stdout.take());
+    let result = match (input, output) {
+        (Some(input), Some(output)) => talk(input, output),
+        _ => Err("连不上 Codex".into()),
+    };
+    // 输入关闭后它会自己退出，等不到再结束它
+    let closed = Instant::now();
+    while matches!(child.try_wait(), Ok(None)) {
+        if closed.elapsed() > EXIT_TIMEOUT {
+            let _ = child.kill();
+            let _ = child.wait();
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let snapshot = parse_answer(&result?, clock::format(clock::now()))?;
+    let name = snapshot.account.as_deref().unwrap_or_default().replace(|c: char| !c.is_ascii_alphanumeric() && c != '-', "_");
+    let (file, temp) = (data.join(format!("gpt-{name}.json")), data.join(format!("gpt-{name}.json.tmp")));
+    let text = serde_json::to_string_pretty(&snapshot).map_err(|e| e.to_string())?;
+    fs::write(&temp, text).and_then(|_| fs::rename(&temp, &file)).map_err(|e| e.to_string())
+}
+
+fn talk(mut input: impl Write, output: impl Read + Send + 'static) -> Result<serde_json::Value, String> {
+    let (sender, lines) = mpsc::channel();
+    std::thread::spawn(move || {
+        for line in BufReader::new(output).lines().map_while(Result::ok) {
+            if sender.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    let mut send = |text: &str| writeln!(input, "{text}").and_then(|_| input.flush()).map_err(|e| e.to_string());
+    send(concat!(r#"{"id":1,"method":"initialize","params":{"clientInfo":{"name":"credit-monitor","title":"Credit Monitor","version":""#, env!("CARGO_PKG_VERSION"), r#""}}}"#))?;
+    let started = Instant::now();
+    loop {
+        let left = QUERY_TIMEOUT.checked_sub(started.elapsed()).ok_or("Codex 没有回应")?;
+        let line = lines.recv_timeout(left).map_err(|_| "Codex 没有回应")?;
+        let Ok(mut answer) = serde_json::from_str::<serde_json::Value>(&line) else { continue };
+        if answer.get("id").is_some() {
+            if let Some(message) = answer.pointer("/error/message").and_then(|m| m.as_str()) {
+                return Err(message.lines().next().unwrap_or_default().into());
+            }
+        }
+        match answer["id"].as_i64() {
+            Some(1) => {
+                send(r#"{"method":"initialized"}"#)?;
+                send(r#"{"id":2,"method":"account/rateLimits/read"}"#)?;
+            }
+            Some(2) => return Ok(answer["result"].take()),
+            _ => {}
+        }
+    }
+}
+
+fn parse_answer(answer: &serde_json::Value, observed_at: String) -> Result<Snapshot, String> {
+    let limits = &answer["rateLimits"];
+    let windows: Vec<Window> = ["primary", "secondary"]
+        .iter()
+        .filter_map(|key| {
+            let raw = &limits[key];
+            let id = match raw["windowDurationMins"].as_i64()? {
+                300 => "five_hour",
+                10080 => "weekly",
+                _ => return None,
+            };
+            let used_percent = raw["usedPercent"].as_f64()?;
+            // 没用过时返回的重置时间只是“现在 + 5 小时”，没有意义
+            let is_idle = id == "five_hour" && used_percent == 0.0;
+            let resets_at = raw["resetsAt"].as_i64().filter(|_| !is_idle).map(clock::format);
+            Some(Window { id: id.into(), group: None, used_percent, resets_at, observed_at: observed_at.clone() })
+        })
+        .collect();
+    let text = |value: &serde_json::Value| value.as_str().filter(|s| !s.is_empty()).map(String::from);
+    let account = text(&answer["accountId"]).ok_or("Codex 没有说是哪个账号")?;
+    if windows.is_empty() {
+        return Err("Codex 没有返回额度".into());
+    }
+    Ok(Snapshot { account: Some(account), plan: text(&limits["planType"]), observed_at, windows })
+}
+
+/// 把主动读到的并进日志里的记录，每个账号留较新的一条。
+/// 主动读到的只有账号编号，日志里的还带着用户编号，按前半段对上。
+pub fn merge(mut logs: Vec<Snapshot>, live: Vec<Snapshot>) -> Vec<Snapshot> {
+    for snapshot in live {
+        let Some(account) = snapshot.account.clone() else { continue };
+        let same: Vec<usize> = (0..logs.len()).filter(|&i| logs[i].account.as_deref().and_then(|a| a.split('/').next()) == Some(&account)).collect();
+        match same[..] {
+            [] => logs.push(snapshot),
+            [i] if logs[i].observed_at < snapshot.observed_at => logs[i] = Snapshot { account: logs[i].account.take(), ..snapshot },
+            // 同一个团队里有好几个人时分不清是谁的，不记
+            _ => {}
+        }
+    }
+    logs
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn live_answers_join_the_logs() {
+        let answer = |used: i32| serde_json::json!({"accountId": "one", "rateLimits": {"planType": "team",
+            "primary": {"usedPercent": 0, "windowDurationMins": 300, "resetsAt": 1798389482},
+            "secondary": {"usedPercent": used, "windowDurationMins": 10080, "resetsAt": 1798951519}}});
+        let live = |at: &str| parse_answer(&answer(13), at.into()).unwrap();
+        let got = live("2026-12-27T04:00:00Z");
+        assert_eq!(got.windows.iter().map(|w| (w.id.as_str(), w.used_percent, w.resets_at.is_some())).collect::<Vec<_>>(), [("five_hour", 0.0, false), ("weekly", 13.0, true)]);
+        assert!(parse_answer(&serde_json::json!({"rateLimits": {}}), String::new()).is_err());
+
+        let log = |account: &str| Snapshot { account: Some(account.into()), plan: None, observed_at: "2026-12-27T03:00:00.5Z".into(), windows: vec![] };
+        let show = |all: Vec<Snapshot>| all.iter().map(|s| (s.account.clone().unwrap(), s.windows.len())).collect::<Vec<_>>();
+        let one = |account: &str, count| vec![(account.to_string(), count)];
+        assert_eq!(show(merge(vec![log("one/u")], vec![got.clone()])), one("one/u", 2));
+        assert_eq!(show(merge(vec![log("one/u")], vec![live("2026-12-27T02:00:00Z")])), one("one/u", 0));
+        assert_eq!(show(merge(vec![], vec![got.clone()])), one("one", 2));
+        assert_eq!(show(merge(vec![log("one/u"), log("one/w")], vec![got])), [("one/u".to_string(), 0), ("one/w".to_string(), 0)]);
+    }
 
     fn row(at: &str, id: &str, used: i32) -> String {
         format!(r#"{{"timestamp":"{at}","payload":{{"rate_limits":{{"limit_id":"{id}","primary":{{"used_percent":{used},"window_minutes":300,"resets_at":1798113600}},"secondary":{{"used_percent":11,"window_minutes":10080,"resets_at":1798541577}}}}}}}}"#)
